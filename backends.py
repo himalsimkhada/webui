@@ -15,7 +15,10 @@ import requests
 import registry
 
 WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
-BACKEND_TIMEOUT = float(os.environ.get("BACKEND_TIMEOUT", "5"))
+# Zone/config saves validate with named-checkzone / named-checkconf and then
+# reload, which can take several seconds. Too short a timeout reports a
+# failure for a change that actually went through (and a retry duplicates it).
+BACKEND_TIMEOUT = float(os.environ.get("BACKEND_TIMEOUT", "30"))
 
 MODULES = {}
 _sessions = {}

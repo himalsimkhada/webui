@@ -210,10 +210,12 @@ installed via `install.sh`):
 |----------|---------|---------|
 | `PORTAL_MODULES` | `nginx=http://host.docker.internal:8400,bind=http://host.docker.internal:5000` | Comma-separated `name=base_url` list that **seeds** the service registry on first run |
 | `SERVICE_REGISTRY_FILE` | `services.json` | Where registered services persist (a named volume `/data/services.json` in Docker) |
-| `WEBUI_PASSWORD` | *(empty = auth off)* | Single shared password. **Every backend must use the same value** so the facade can log in automatically |
-| `SECRET_KEY` | *(dev default)* | Secret used to sign the session cookie; set a random value |
+| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Single shared password. **Every backend must use the same value** so the facade can log in automatically |
+| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
+| `SECRET_KEY` | *(random per process)* | Secret used to sign the session cookie. Set a long random value so logins survive restarts |
+| `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated CIDRs whose `X-Forwarded-For` header is trusted for the login lockout |
 | `WEBUI_PORT` | `8080` | Host port the portal is published on |
-| `BACKEND_TIMEOUT` | `5` | Seconds to wait for backend responses |
+| `BACKEND_TIMEOUT` | `30` | Seconds to wait for backend responses. Zone/config saves validate and reload BIND, so keep it generous |
 
 ---
 
@@ -245,9 +247,11 @@ The bundled backends match this out of the box:
 ## Security notes
 
 - Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
-- Sessions use a signed cookie (set `SECRET_KEY`!), with **brute-force lockout** (5 failed logins → 15 min block).
+- Logging in to the portal gives control of every backend, so it refuses API requests when `WEBUI_PASSWORD` is empty (unless `ALLOW_NO_AUTH=true`).
+- Sessions use a signed `HttpOnly`, `SameSite=Lax` cookie. There is no fixed fallback `SECRET_KEY`: without one, a random key is used. **Brute-force lockout** (5 failed logins → 15 min block) uses the real client IP; `X-Forwarded-For` is only trusted from `TRUSTED_PROXIES`.
+- **CSRF protection:** every `POST`/`PUT`/`DELETE`/`PATCH` must send the header `X-Webui-Request: 1` (the bundled frontend always does). A malicious page can't add that header to a cross-site request, so it can't make a logged-in browser change anything. Scripts calling the API directly must send it too.
 - Backend access goes through `host.docker.internal` / explicit URLs only — the portal never exposes or proxies arbitrary external hosts beyond the registered services (path-traversal safe).
-- `/healthz` and `/readyz` are open (probes); `/metrics` and every `/api/*` endpoint require auth when a password is set.
+- `/healthz` and `/readyz` are open (probes); `/metrics` and every `/api/*` endpoint require auth.
 - No build step, no runtime downloads, no telemetry, no analytics.
 
 ---

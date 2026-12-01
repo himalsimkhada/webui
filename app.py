@@ -1,5 +1,9 @@
+import hmac
+import ipaddress
+import logging
 import os
 import re
+import secrets
 import time
 from collections import defaultdict
 from datetime import timedelta
@@ -11,11 +15,45 @@ import registry
 import system_info
 
 app = Flask(__name__)
+log = logging.getLogger("webui")
 
-# Password gate: if WEBUI_PASSWORD is empty/not set, authentication is disabled.
+
+def _env_flag(name):
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Password gate. Logging in here gives control of every backend (the facade
+# logs in to them with the shared password), so with no WEBUI_PASSWORD the API
+# refuses requests unless ALLOW_NO_AUTH=true is set on purpose.
 WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
-app.secret_key = os.environ.get("SECRET_KEY", "webui-dev-secret-change-me")
+ALLOW_NO_AUTH = _env_flag("ALLOW_NO_AUTH")
+
+# Session-signing key. Never a fixed fallback: whoever knows the key can forge
+# a logged-in cookie. Without SECRET_KEY (or with the example placeholder),
+# use a random per-process key; logins then reset on restart.
+_secret = os.environ.get("SECRET_KEY", "").strip()
+if not _secret or _secret == "change-me-to-a-long-random-string":
+    log.warning("SECRET_KEY is not set; using a random key, so logins reset on restart.")
+    _secret = secrets.token_hex(32)
+app.secret_key = _secret
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=30)
+# Lax keeps the cookie off cross-site POSTs (CSRF); HttpOnly keeps it from scripts.
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+
+if not WEBUI_PASSWORD:
+    if ALLOW_NO_AUTH:
+        log.warning("Authentication is DISABLED (ALLOW_NO_AUTH=true). Anyone who can reach the portal controls every backend.")
+    else:
+        log.error("WEBUI_PASSWORD is not set: the API will reject requests. "
+                  "Set WEBUI_PASSWORD, or ALLOW_NO_AUTH=true to run without a password.")
+
+# Every state-changing request must carry this header. A browser can't add a
+# custom header to a cross-site request without a CORS preflight, which this
+# app never allows, so a malicious page can't make a logged-in browser POST
+# here. The bundled frontend sends it on every call.
+CSRF_HEADER = "X-Webui-Request"
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 
 # Brute-force protection: N failed logins per IP within the window = temporary lockout.
 MAX_LOGIN_FAILURES = 5
@@ -28,9 +66,50 @@ _login_locked_until = {}
 OPEN_PATHS = ("/healthz", "/readyz")
 
 
+def _parse_networks(spec):
+    nets = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            log.warning("Ignoring invalid TRUSTED_PROXIES entry: %s", part)
+    return nets
+
+
+# Proxies whose X-Forwarded-For header we believe (e.g. nginx in front of the
+# portal). Requests from anywhere else are identified by their own address.
+TRUSTED_PROXIES = _parse_networks(os.environ.get(
+    "TRUSTED_PROXIES",
+    "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+))
+
+
+def _is_trusted_proxy(addr):
+    try:
+        ip = ipaddress.ip_address(addr)
+    except ValueError:
+        return False
+    return any(ip in net for net in TRUSTED_PROXIES)
+
+
 def _client_ip():
-    return (request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or request.remote_addr or "unknown")
+    """Real client IP for the login lockout.
+
+    X-Forwarded-For is only honoured from a trusted proxy and is read right to
+    left: entries a client writes itself are on the left, so the first
+    untrusted address from the right is the client.
+    """
+    remote = request.remote_addr or "unknown"
+    if not _is_trusted_proxy(remote):
+        return remote
+    hops = [h.strip() for h in request.headers.get("X-Forwarded-For", "").split(",") if h.strip()]
+    for hop in reversed(hops):
+        if not _is_trusted_proxy(hop):
+            return hop
+    return hops[0] if hops else remote
 
 
 def _lockout_remaining(ip):
@@ -86,13 +165,25 @@ def record_status(response):
 
 
 @app.before_request
-def protect_endpoints():
-    if not WEBUI_PASSWORD:
+def csrf_guard():
+    if request.method in SAFE_METHODS or request.url_rule is None:
         return None
+    if request.headers.get(CSRF_HEADER) != "1":
+        return _err(f"Missing {CSRF_HEADER} header", code=403)
+    return None
+
+
+@app.before_request
+def protect_endpoints():
     if request.path in OPEN_PATHS:
         return None
     if request.endpoint in ("index", "static", "api_login", "api_session"):
         return None
+    if not WEBUI_PASSWORD:
+        if ALLOW_NO_AUTH:
+            return None
+        return _err("Authentication is not configured: set WEBUI_PASSWORD "
+                    "(or ALLOW_NO_AUTH=true to run without one)", code=503)
     if not is_authenticated():
         return _err("Unauthorized", code=401)
     return None
@@ -141,21 +232,26 @@ def api_metrics_portal():
 @app.route("/api/session")
 def api_session():
     if not WEBUI_PASSWORD:
-        return _ok({"auth": True, "auth_required": False})
+        if ALLOW_NO_AUTH:
+            return _ok({"auth": True, "auth_required": False})
+        return _ok({"auth": False, "auth_required": True, "configured": False})
     return _ok({"auth": is_authenticated(), "auth_required": True})
 
 
 @app.route("/api/login", methods=["POST"])
 def api_login():
     if not WEBUI_PASSWORD:
-        return _err("Authentication is not enabled")
+        if ALLOW_NO_AUTH:
+            return _err("Authentication is not enabled")
+        return _err("Authentication is not configured: set WEBUI_PASSWORD on the portal", code=503)
     ip = _client_ip()
     remaining = _lockout_remaining(ip)
     if remaining > 0:
-        return _err(f"Too many failed attempts. Try again in {int(remaining / 60)} minute(s).", code=429)
-    data = request.json or {}
+        return _err(f"Too many failed attempts. Try again in {max(1, -(-remaining // 60))} minute(s).", code=429)
+    data = request.get_json(silent=True) or {}
     password = data.get("password", "")
-    if password != WEBUI_PASSWORD:
+    if not isinstance(password, str) or not hmac.compare_digest(
+            password.encode(), WEBUI_PASSWORD.encode()):
         _record_failure(ip)
         return _err("Incorrect password", code=401)
     _clear_failures(ip)

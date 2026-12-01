@@ -14,12 +14,25 @@ function toggleTheme() {
 }
 
 function toast(msg, ok = true) {
+  // Toasts are one line; multi-line details (named-checkzone output etc.)
+  // belong in a persistent output box next to the action.
+  const text = String(msg == null ? "" : msg);
+  const first = text.split("\n")[0];
   const t = $("toast");
-  t.textContent = msg;
+  t.textContent = first + (first !== text.trim() ? " (details below)" : "");
   t.classList.toggle("status-error", !ok);
   t.classList.remove("hidden");
   clearTimeout(t._timer);
-  t._timer = setTimeout(() => t.classList.add("hidden"), 3200);
+  t._timer = setTimeout(() => t.classList.add("hidden"), ok ? 3200 : 6000);
+}
+
+// Show a (possibly multi-line) result in an output element; "" clears it.
+function showOutput(id, msg, ok = false) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = msg || "";
+  el.classList.toggle("status-error", !!msg && !ok);
+  el.classList.toggle("hidden", !msg);
 }
 
 // ── modal dialog ▸──────────────────────────────────────────────────────────
@@ -39,12 +52,17 @@ function maskClick(e) {
 }
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
 
+// Sent on every request; the server rejects state-changing requests without
+// it (a cross-site page can't add custom headers, so this blocks CSRF).
+const CSRF_HEADERS = { "X-Webui-Request": "1" };
+
 async function api(path, opts = {}) {
-  const r = await fetch(path, {
-    headers: opts.body ? { "Content-Type": "application/json" } : undefined,
-    credentials: "same-origin",
-    ...opts,
-  });
+  const headers = {
+    ...CSRF_HEADERS,
+    ...(opts.body ? { "Content-Type": "application/json" } : {}),
+    ...(opts.headers || {}),
+  };
+  const r = await fetch(path, { credentials: "same-origin", ...opts, headers });
   if (r.status === 401) { showLogin(); throw new Error("Unauthorized"); }
   if (r.status === 429) { const d = await r.json().catch(() => ({})); throw new Error(d.error || "Locked"); }
   if (opts.raw) return r;
@@ -72,6 +90,12 @@ async function init() {
   try {
     const r = await api("/api/session");
     AUTHD = r.data;
+    if (AUTHD.configured === false) {
+      showLogin();
+      $("login-error").textContent = "The portal has no password configured. Set WEBUI_PASSWORD and restart it.";
+      $("login-error").classList.remove("hidden");
+      return;
+    }
     if (!AUTHD.auth) { showLogin(); return; }
     showApp();
     const saved = restoreView();
@@ -1152,20 +1176,32 @@ async function fileToBase64(f) {
 async function restoreFrom(fileInput, url, statusId, jsonB64) {
   const f = fileInput.files[0];
   if (!f) { toast("Choose a backup file", false); return; }
-  let body, headers;
+  let body;
+  const headers = { ...CSRF_HEADERS };
   if (jsonB64) {
     body = JSON.stringify({ data: await fileToBase64(f) });
-    headers = { "Content-Type": "application/json" };
+    headers["Content-Type"] = "application/json";
   } else {
     body = new FormData();
     body.append("file", f);
   }
+  fileInput.value = "";  // allow picking the same file again
   try {
     const r = await fetch(url, { method: "POST", body, headers, credentials: "same-origin" });
+    if (r.status === 401) { showLogin(); return; }
     const d = await r.json().catch(() => ({}));
-    $(statusId).textContent = d.message || (r.ok ? "Restored" : d.error);
-    toast(d.message || "Restored", r.ok);
-  } catch (e) { toast(e.message, false); }
+    if (r.ok) {
+      const warnings = (d.data && d.data.warnings) || [];
+      const msg = (d.message || "Restored") + (warnings.length ? "\nWarnings:\n" + warnings.join("\n") : "");
+      showOutput(statusId, msg, true);
+      toast(d.message || "Restored", true);
+    } else {
+      // The backend's error says what failed and whether files were rolled back.
+      const msg = d.error || ("Restore failed (HTTP " + r.status + ")");
+      showOutput(statusId, msg, false);
+      toast(msg, false);
+    }
+  } catch (e) { showOutput(statusId, e.message, false); toast(e.message, false); }
 }
 
 // ── BIND module ────────────────────────────────────────────────────────────
@@ -1415,15 +1451,31 @@ async function viewBindZone(name) {
     renderBindZoneSource(r.data.source);
     $("bzone-raw-editor").value = r.data.raw;
     $("bzone-raw-wrap").classList.add("hidden");
-    $("bzone-raw-status").textContent = "";
+    showOutput("bzone-raw-status", "");
+    showOutput("brec-status", "");
     $("bzone-check-output").textContent = "";
+
+    // The backend refuses structured edits for zones it can't rewrite safely
+    // ($INCLUDE, $GENERATE, several $ORIGINs...). Older backends don't send
+    // the flag, so treat a missing flag as editable.
+    const editable = r.data.structured_edit !== false;
+    $("brec-form").classList.toggle("hidden", !editable);
+    const note = $("bzone-edit-note");
+    note.textContent = editable ? "" :
+      "The record editor can't safely change this zone (" +
+      (r.data.structured_edit_problem || "unsupported zone file features") +
+      "). Use Edit Raw File below instead.";
+    note.classList.toggle("hidden", editable);
+
     const body = $("brecords-body");
     body.innerHTML = "";
     (r.data.records || []).forEach((rec, i) => {
       const tr = document.createElement("tr");
+      const del = editable
+        ? `<button class="danger" style="padding:2px 8px" title="Delete record" onclick="deleteBindRecord(${i})">x</button>`
+        : "";
       tr.innerHTML = `<td>${esc(rec.name)}</td><td>${esc(rec.ttl)}</td><td>${esc(rec.type)}</td>
-        <td>${esc(rec.value)}</td>
-        <td><button class="danger" style="padding:2px 8px" onclick="deleteBindRecord(${i})">x</button></td>`;
+        <td>${esc(rec.value)}</td><td>${del}</td>`;
       body.appendChild(tr);
     });
   } catch (e) { toast(e.message, false); }
@@ -1465,6 +1517,7 @@ async function addBindRecord() {
     ttl: parseInt($("brec-ttl").value, 10) || 3600,
   };
   if (!data.value) return toast("Value required", false);
+  showOutput("brec-status", "");
   try {
     await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/record"), {
       method: "POST", body: JSON.stringify(data),
@@ -1473,16 +1526,31 @@ async function addBindRecord() {
     $("brec-name").value = "";
     $("brec-value").value = "";
     viewBindZone(BZ.zone);
-  } catch (e) { toast(e.message, false); }
+  } catch (e) {
+    // Validation errors (named-checkzone) span several lines: keep them visible.
+    showOutput("brec-status", e.message);
+    toast(e.message, false);
+  }
 }
 
 async function deleteBindRecord(idx) {
-  if (!BZ.zone) return;
+  const rec = BZ.doc && BZ.doc.records && BZ.doc.records[idx];
+  if (!BZ.zone || !rec) return;
+  if (!confirm(`Delete this record from ${BZ.zone}?\n\n${rec.name}  ${rec.ttl}  ${rec.type}  ${rec.value}`)) return;
+  showOutput("brec-status", "");
   try {
-    await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/record/" + idx), { method: "DELETE", body: "{}" });
+    // Send what we expect at this position, so the backend refuses the delete
+    // if the zone changed since it was loaded (instead of deleting another record).
+    await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/record/" + idx), {
+      method: "DELETE",
+      body: JSON.stringify({ expect: { name: rec.name, type: rec.type, value: rec.value } }),
+    });
     toast("Record removed");
     viewBindZone(BZ.zone);
-  } catch (e) { toast(e.message, false); }
+  } catch (e) {
+    showOutput("brec-status", e.message);
+    toast(e.message, false);
+  }
 }
 
 async function deleteBindZone() {
@@ -1504,7 +1572,7 @@ function toggleBindRaw() {
   wrap.classList.toggle("hidden");
   if (hidden) {
     $("bzone-raw-editor").value = (BZ.doc && BZ.doc.raw) || "";
-    $("bzone-raw-status").textContent = "";
+    showOutput("bzone-raw-status", "");
   }
 }
 
@@ -1514,12 +1582,13 @@ async function saveBindRawZone() {
     await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/file"), {
       method: "PUT", body: JSON.stringify({ content: $("bzone-raw-editor").value }),
     });
-    toast("Zone file saved");
-    $("bzone-raw-status").textContent = "Saved. Reloaded BIND.";
+    // Reload so the editor shows what was saved (the backend may have bumped the SOA serial).
+    toast("Zone file saved and BIND reloaded");
     viewBindZone(BZ.zone);
   } catch (e) {
+    // Nothing was saved; keep the editor open with the full checker output.
     toast(e.message, false);
-    $("bzone-raw-status").textContent = "Error: " + e.message;
+    showOutput("bzone-raw-status", e.message);
   }
 }
 
@@ -1529,7 +1598,7 @@ async function revertBindRawZone() {
     const r = await api(BD("api/zone/" + encodeURIComponent(BZ.zone)));
     BZ.doc = r.data;
     $("bzone-raw-editor").value = r.data.raw;
-    $("bzone-raw-status").textContent = "Reverted to saved version.";
+    showOutput("bzone-raw-status", "Reverted to saved version.", true);
   } catch (e) { toast(e.message, false); }
 }
 

@@ -8,10 +8,14 @@ services:
     ports:
       - "${WEBUI_PORT:-8080}:8080"
     environment:
-      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-change-me}
-      SECRET_KEY: ${SECRET_KEY:-change-me-to-a-long-random-string}
+      # No defaults on purpose: without WEBUI_PASSWORD the API refuses requests,
+      # and without SECRET_KEY a random one is used (never a known value).
+      WEBUI_PASSWORD: ${WEBUI_PASSWORD:-}
+      SECRET_KEY: ${SECRET_KEY:-}
+      ALLOW_NO_AUTH: ${ALLOW_NO_AUTH:-false}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       PORTAL_MODULES: ${PORTAL_MODULES:-nginx=http://host.docker.internal:8400,bind=http://host.docker.internal:5000}
-      BACKEND_TIMEOUT: ${BACKEND_TIMEOUT:-5}
+      BACKEND_TIMEOUT: ${BACKEND_TIMEOUT:-30}
       SERVICE_NAME: webui
       SERVICE_REGISTRY_FILE: /data/services.json
     volumes:

@@ -152,8 +152,8 @@
         <button onclick="nginxBackup()">Download Backup</button>
         <label class="file-btn secondary" for="nrestore-file">Restore Backup</label>
         <input type="file" id="nrestore-file" accept=".tar.gz,.gz" style="display:none" />
-        <span id="nbackup-status" class="small-text"></span>
       </div>
+      <pre id="nbackup-status" class="small-output hidden"></pre>
     </div>
   </section>
 
@@ -192,8 +192,8 @@
           <button onclick="bindBackup()">Download Backup</button>
           <label class="file-btn secondary" for="brestore-file">Restore Backup</label>
           <input type="file" id="brestore-file" accept=".tar.gz,.gz" style="display:none" />
-          <span id="bbackup-status" class="small-text"></span>
         </div>
+        <pre id="bbackup-status" class="small-output hidden"></pre>
         <p class="mapper-hint">Backup includes the BIND config files, all zone data files, and the rndc key. Restore validates with <code>named-checkconf</code>/<code>named-checkzone</code> before applying.</p>
       </div>
     </div>
@@ -232,7 +232,8 @@
               <div id="bzone-info" class="zone-info-inline"></div>
             </div>
             <div id="bzone-source" class="zone-source"></div>
-            <div class="inline-form">
+            <div id="bzone-edit-note" class="zone-edit-note hidden"></div>
+            <div id="brec-form" class="inline-form">
               <input id="brec-name" placeholder="name (@ for apex)" />
               <select id="brec-type">
                 <option>A</option><option>AAAA</option><option>CNAME</option>
@@ -243,6 +244,7 @@
               <input id="brec-ttl" type="number" value="3600" title="TTL (seconds)" style="width:80px" />
               <button onclick="addBindRecord()">Add Record</button>
             </div>
+            <pre id="brec-status" class="small-output hidden"></pre>
             <div class="records-table-wrap">
               <table>
                 <thead><tr><th>Name</th><th>TTL</th><th>Type</th><th>Value</th><th></th></tr></thead>
@@ -255,8 +257,8 @@
               <div class="btn-row" style="margin-top:8px">
                 <button onclick="saveBindRawZone()">Save Raw File</button>
                 <button class="secondary" onclick="revertBindRawZone()">Revert</button>
-                <span id="bzone-raw-status" class="small-text"></span>
               </div>
+              <pre id="bzone-raw-status" class="small-output hidden"></pre>
             </div>
             <div class="btn-row">
               <button class="secondary" onclick="toggleBindRaw()">Edit Raw File</button>

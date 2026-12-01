@@ -17,6 +17,7 @@ PASSWORD = "test-password-123"
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     a.WEBUI_PASSWORD = PASSWORD
+    a.ALLOW_NO_AUTH = False
     a._login_failures.clear()
     a._login_locked_until.clear()
     a.app.config["TESTING"] = True
@@ -24,7 +25,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("PORTAL_MODULES", "")
     registry.reset()
     backends.sync_modules()
-    yield a.app.test_client()
+    c = a.app.test_client()
+    # The frontend sends this on every request (CSRF guard); tests do too.
+    c.environ_base["HTTP_X_WEBUI_REQUEST"] = "1"
+    yield c
     registry.reset()
 
 
@@ -249,3 +253,69 @@ def test_modate_requires_valid_module_name(client, monkeypatch):
     _login(client)
     r = client.post("/api/module/../proxy/x", json={})
     assert r.status_code in (400, 404)
+
+# ── Hardening: CSRF header, no-password mode, secret key, proxy headers ────
+
+def test_state_changing_request_without_csrf_header_is_rejected(client):
+    _login(client)
+    plain = a.app.test_client()
+    with client.session_transaction() as s:
+        auth = dict(s)
+    with plain.session_transaction() as s:
+        s.update(auth)
+    r = plain.post("/api/services", json={"name": "x", "url": "http://x:1"})
+    assert r.status_code == 403
+    assert "X-Webui-Request" in r.get_json()["error"]
+    r = plain.post("/api/module/bind/proxy/api/restore", data={"file": "x"})
+    assert r.status_code == 403
+    assert plain.get("/api/services").status_code == 200   # reads stay allowed
+
+
+def test_no_password_rejects_api_by_default(client):
+    a.WEBUI_PASSWORD = ""
+    r = client.get("/api/services")
+    assert r.status_code == 503
+    assert "WEBUI_PASSWORD" in r.get_json()["error"]
+    assert client.get("/api/session").get_json()["data"] == {
+        "auth": False, "auth_required": True, "configured": False}
+    assert client.post("/api/login", json={"password": ""}).status_code == 503
+    assert client.get("/healthz").status_code == 200
+
+
+def test_no_password_with_explicit_opt_out(client):
+    a.WEBUI_PASSWORD = ""
+    a.ALLOW_NO_AUTH = True
+    assert client.get("/api/services").status_code == 200
+    assert client.get("/api/session").get_json()["data"]["auth_required"] is False
+
+
+def test_secret_key_is_never_a_known_value():
+    assert a.app.secret_key not in ("webui-dev-secret-change-me", "change-me-to-a-long-random-string")
+    assert len(a.app.secret_key) >= 32
+    assert a.app.config["SESSION_COOKIE_SAMESITE"] == "Lax"
+
+
+def test_spoofed_forwarded_for_does_not_bypass_lockout(client):
+    env = {"REMOTE_ADDR": "203.0.113.7"}
+    for i in range(5):
+        client.post("/api/login", json={"password": "wrong"},
+                    headers={"X-Forwarded-For": f"198.51.100.{i}"}, environ_base=env)
+    r = client.post("/api/login", json={"password": PASSWORD},
+                    headers={"X-Forwarded-For": "198.51.100.99"}, environ_base=env)
+    assert r.status_code == 429
+
+
+def test_client_ip_trusts_forwarded_for_only_from_proxies():
+    with a.app.test_request_context("/", environ_base={"REMOTE_ADDR": "172.18.0.5"},
+                                    headers={"X-Forwarded-For": "1.2.3.4, 203.0.113.9"}):
+        assert a._client_ip() == "203.0.113.9"
+    with a.app.test_request_context("/", environ_base={"REMOTE_ADDR": "203.0.113.50"},
+                                    headers={"X-Forwarded-For": "1.2.3.4"}):
+        assert a._client_ip() == "203.0.113.50"
+
+
+def test_backend_timeout_default_is_generous(monkeypatch):
+    import importlib
+    monkeypatch.delenv("BACKEND_TIMEOUT", raising=False)
+    mod = importlib.reload(backends)
+    assert mod.BACKEND_TIMEOUT == 30
