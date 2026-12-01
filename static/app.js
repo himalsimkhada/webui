@@ -146,6 +146,14 @@ function esc(s) {
     { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// A value as a JavaScript string literal for an inline onclick="fn(...)".
+// esc() alone is NOT enough there: the browser decodes &#39; back to ' before
+// running the handler, so a name containing a quote could inject script.
+// JSON.stringify makes a safe JS literal; esc() then makes it attribute-safe.
+function jsArg(v) {
+  return esc(JSON.stringify(String(v == null ? "" : v)));
+}
+
 // ── views ─────────────────────────────────────────────────────────────────
 let CURRENT_VIEW = "dashboard";
 const VIEW_KEY = "portal-view";
@@ -272,8 +280,8 @@ function renderModules(mods) {
         </div>
         <div class="module-actions btn-row">
           ${(m.type === "nginx" || m.type === "bind") && m.enabled
-            ? `<button class="secondary" onclick="openModule('${esc(m.name)}', '${esc(m.type)}')">Manage</button>` : ""}
-          <button class="secondary" onclick="viewModule('${esc(m.name)}')">Metrics</button>
+            ? `<button class="secondary" onclick="openModule(${jsArg(m.name)}, ${jsArg(m.type)})">Manage</button>` : ""}
+          <button class="secondary" onclick="viewModule(${jsArg(m.name)})">Metrics</button>
         </div>
       </div>`);
   }
@@ -353,12 +361,12 @@ async function loadServices() {
         <td class="small-text">${esc(s.url)}</td>
         <td><span class="badge ${cls}" title="${esc(s.error || "")}">${status}</span></td>
         <td class="btn-row" style="margin:0">
-          ${manage ? `<button class="secondary" onclick="openModule('${esc(s.name)}','${esc(s.type)}')">Manage</button>` : ""}
-          <button class="secondary" onclick="openEditService('${esc(s.name)}')">Edit</button>
-          <button class="secondary" onclick="viewModule('${esc(s.name)}')">Metrics</button>
-          <button class="secondary" onclick="testService('${esc(s.name)}')">Test</button>
-          <button class="secondary" onclick="toggleService('${esc(s.name)}')">${s.enabled ? "Disable" : "Enable"}</button>
-          <button class="danger" onclick="deleteService('${esc(s.name)}')">Delete</button>
+          ${manage ? `<button class="secondary" onclick="openModule(${jsArg(s.name)},${jsArg(s.type)})">Manage</button>` : ""}
+          <button class="secondary" onclick="openEditService(${jsArg(s.name)})">Edit</button>
+          <button class="secondary" onclick="viewModule(${jsArg(s.name)})">Metrics</button>
+          <button class="secondary" onclick="testService(${jsArg(s.name)})">Test</button>
+          <button class="secondary" onclick="toggleService(${jsArg(s.name)})">${s.enabled ? "Disable" : "Enable"}</button>
+          <button class="danger" onclick="deleteService(${jsArg(s.name)})">Delete</button>
         </td>
       </tr>`;
     }).join("") || `<tr><td colspan="5" class="small-text">No services registered.</td></tr>`;
@@ -439,7 +447,7 @@ function svcForm(svc) {
       <div class="url-preview">It will connect to <code id="svc-preview"></code></div>
       <div id="svc-form-error" class="status-error hidden"></div>
       <div class="modal-actions">
-        <button class="primary" onclick="${edit ? "updateService('" + svc.name + "')" : "addService()"}">${edit ? "Save changes" : "Register service"}</button>
+        <button class="primary" onclick="${edit ? "updateService(" + jsArg(svc.name) + ")" : "addService()"}">${edit ? "Save changes" : "Register service"}</button>
         <button class="secondary" onclick="closeModal()">Cancel</button>
       </div>
     </div>`;
@@ -658,9 +666,9 @@ async function ngxSites() {
         <td class="small-text">${esc(s.path || "—")}</td>
         <td><span class="badge ${s.enabled ? "green" : ""}">${s.enabled ? "enabled" : "disabled"}</span></td>
         <td class="btn-row" style="margin:0">
-          <button class="secondary" onclick="ngxToggleSite('${esc(s.name)}')">${s.enabled ? "Disable" : "Enable"}</button>
-          <button class="primary" onclick="openEditSite('${esc(s.name)}')">Edit</button>
-          <button class="danger" onclick="deleteNginxSite('${esc(s.name)}')">Delete</button>
+          <button class="secondary" onclick="ngxToggleSite(${jsArg(s.name)})">${s.enabled ? "Disable" : "Enable"}</button>
+          <button class="primary" onclick="openEditSite(${jsArg(s.name)})">Edit</button>
+          <button class="danger" onclick="deleteNginxSite(${jsArg(s.name)})">Delete</button>
         </td>
       </tr>`).join("")
     : `<tr><td colspan="4" class="small-text">No sites found. Use “New reverse-proxy site” to add one.</td></tr>`;
@@ -810,8 +818,8 @@ function renderSslCerts() {
         <td class="small-text">${esc(c.cert)}</td>
         <td class="small-text">${esc(c.key)}</td>
         <td class="btn-row" style="margin:0">
-          <button class="primary" onclick="openEditSsl('${esc(c.name)}')">Edit</button>
-          <button class="danger" onclick="deleteSslCert('${esc(c.name)}')">Delete</button>
+          <button class="primary" onclick="openEditSsl(${jsArg(c.name)})">Edit</button>
+          <button class="danger" onclick="deleteSslCert(${jsArg(c.name)})">Delete</button>
         </td>
       </tr>`).join("")
     : `<tr><td colspan="4" class="small-text">No saved certificates. Add one to reuse it in the site forms.</td></tr>`;
@@ -850,13 +858,14 @@ function sslModal(title, v) {
         </div>
         <div class="field">
           <label>Key content (PEM)</label>
-          <textarea id="ssl-key-content" class="pem-textarea" rows="6" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----…">${esc(v.key_content || "")}</textarea>
+          <textarea id="ssl-key-content" class="pem-textarea" rows="6" spellcheck="false" placeholder="${v.mode === "content" ? "Leave empty to keep the current private key" : "-----BEGIN PRIVATE KEY-----…"}"></textarea>
+          <span class="svc-hint">The private key is never sent back to the browser.${v.mode === "content" ? " Paste a new one only to replace it." : ""}</span>
         </div>
         <p class="svc-hint">Saved to ${esc("ssl/<name>/")} under the nginx config dir so both nginx and this manager can read them.</p>
       </div>
       <div id="ssl-form-error" class="status-error hidden"></div>
       <div class="modal-actions">
-        <button class="primary" onclick="saveSsl(${v.name ? `'${esc(v.name)}'` : "null"})">${v.name ? "Save changes" : "Add certificate"}</button>
+        <button class="primary" onclick="saveSsl(${v.name ? `${jsArg(v.name)}` : "null"})">${v.name ? "Save changes" : "Add certificate"}</button>
         <button class="secondary" onclick="closeModal()">Cancel</button>
       </div>
     </div>`);
@@ -887,7 +896,10 @@ async function saveSsl(editName) {
   if (contentMode) {
     body.cert_content = $("ssl-cert-content").value;
     body.key_content = $("ssl-key-content").value;
-    if (!body.cert_content.trim() || !body.key_content.trim()) { fail("Paste both the certificate and key content."); return; }
+    // Editing a pasted certificate may leave the key empty: the backend keeps the stored key.
+    const existing = editName && (SSL_CERTS.find((c) => c.name === editName) || {}).mode === "content";
+    if (!body.cert_content.trim()) { fail("Paste the certificate content."); return; }
+    if (!body.key_content.trim() && !existing) { fail("Paste the private key content."); return; }
   } else {
     body.cert = $("ssl-cert").value.trim();
     body.key = $("ssl-key").value.trim();
