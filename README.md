@@ -16,7 +16,7 @@
 
 ### One admin console for your self-hosted services
 
-**A lightweight, dependency-free web facade** that gives you a single login and a
+**A lightweight web facade (one dependency: Flask)** that gives you a single login and a
 single dashboard for your web services — it proxies the APIs of `nginx-webui`,
 `bind9-webui`, and any other backend you register, and renders every one of them
 in one place. No database, no build step, ~35 MB RAM.
@@ -40,8 +40,8 @@ HTTP and the full management dashboards appear here, in your browser.
 
 ## Install — one line
 
-Copy-paste this. No cloning, no setup — the installer bootstraps itself, then asks
-which deployment you want:
+Copy-paste this. The installer clones the repo into `~/webui` (needs `git`),
+then asks which deployment you want:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/himalsimkhada/webui/main/install.sh | bash
@@ -105,7 +105,8 @@ pleasant.
 
 ## Quick start
 
-Install in one command — the installer **bootstraps itself** when streamed, cloning the repo before it runs:
+Install in one command — when streamed, the installer clones the repo into
+`~/webui` (needs `git`) and runs from there:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/himalsimkhada/webui/main/install.sh | bash
@@ -137,6 +138,7 @@ Open http://localhost:8080 and log in with the password you chose.
 
 - Linux (Docker mode) or Linux + Python 3.10+ (manual mode)
 - `sudo` access
+- `git` for the one-line install
 - Docker is **optional** — needed only for the containerized deployment
 - Backend services (`nginx-webui`, `bind9-webui`) are **optional** — install any
   that you want this portal to manage. The installer of each backend offers to
@@ -150,7 +152,7 @@ Supported distros: Debian/Ubuntu (apt), RHEL/Fedora (dnf), Arch (pacman).
 
 | Option | What runs where | When to pick it |
 |---|---|---|
-| **1. Docker** | The portal in a container (pulls the published image) | You want the backends containerized too, hassle-free |
+| **1. Docker** | The portal in a container (pulls the published image) | Recommended: nothing to install on the host besides Docker |
 | **2. Manual** | Everything on this machine, systemd service | Minimal footprint, single server |
 
 ### Option 1 — Docker
@@ -166,7 +168,10 @@ and publishes the portal on **8080**. It reaches backends on the Docker host via
 By hand:
 
 ```bash
-cp .env.example .env     # set PORTAL_MODULES, WEBUI_PASSWORD, SECRET_KEY
+cp .env.example .env
+# edit .env: set WEBUI_PASSWORD (the backends must use the same one), a random
+# SECRET_KEY (openssl rand -hex 32) and PORTAL_MODULES (your backend URLs)
+chmod 600 .env
 docker compose up -d
 ```
 
@@ -225,7 +230,7 @@ The facade expects each backend to expose:
 
 - `/healthz`, `/readyz` — liveness/readiness probes (unauthenticated)
 - `/metrics` — Prometheus text metrics (auth-gated; the facade logs in for you)
-- `/api/*` — JSON API, `POST /api/session` to probe auth state, `POST /api/login` for login
+- `/api/*` — JSON API, `GET /api/session` to probe auth state, `POST /api/login` for login
 
 The bundled backends match this out of the box:
 
@@ -246,6 +251,10 @@ The bundled backends match this out of the box:
 
 ## Security notes
 
+- **Limit who can reach the portal.** Port 8080 is published on every
+  interface by default, and logging in gives control of every backend. Allow
+  only your admin network in the firewall, or put the portal behind a VPN or a
+  TLS reverse proxy.
 - Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
 - Logging in to the portal gives control of every backend, so it refuses API requests when `WEBUI_PASSWORD` is empty (unless `ALLOW_NO_AUTH=true`).
 - Sessions use a signed `HttpOnly`, `SameSite=Lax` cookie. There is no fixed fallback `SECRET_KEY`: without one, a random key is used. **Brute-force lockout** (5 failed logins → 15 min block) uses the real client IP; `X-Forwarded-For` is only trusted from `TRUSTED_PROXIES`.
