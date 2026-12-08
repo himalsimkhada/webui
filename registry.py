@@ -11,20 +11,27 @@ backend service the facade talks to over HTTP:
 - `type`: which management panel a service belongs to ("nginx", "bind", or
   "other"). Several instances may share a type (e.g. an nginx on each server).
 - `url`: base URL of the backend (scheme://host:port).
+- `token`: the backend's API_TOKEN, sent as `Authorization: Bearer <token>`.
+  It is a secret: the file is written with mode 600 and the token is never
+  returned by the API (see public()).
 
 On first load the registry is seeded from PORTAL_MODULES for backward
-compat with the previous static config. The file is only written when an
+compat with the previous static config, with tokens from PORTAL_TOKEN_<NAME>
+(e.g. PORTAL_TOKEN_NGINX; '-' in the name becomes '_'). The file is only written when an
 entry is added/updated/removed.
 """
 import json
 import os
+import re
 import threading
-import uuid
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
 SERVICE_REGISTRY_FILE = os.environ.get("SERVICE_REGISTRY_FILE", "services.json")
 KNOWN_TYPES = ("nginx", "bind")
+MIN_TOKEN_LENGTH = 32
+_TOKEN_RE = re.compile(r"^[\x21-\x7e]+$")  # printable ASCII, no spaces
 _LOCK = threading.RLock()
 _cache = None
 _loaded_once = False
@@ -46,9 +53,14 @@ def _seed():
         if not url:
             continue
         typ = name if name in KNOWN_TYPES else "other"
+        token = os.environ.get(_token_env_name(name), "").strip()
         out.append({"name": name, "type": typ, "url": url, "enabled": True,
-                    "created": int(__import__("time").time())})
+                    "token": token, "created": int(time.time())})
     return out
+
+
+def _token_env_name(name):
+    return "PORTAL_TOKEN_" + re.sub(r"[^A-Za-z0-9]", "_", name).upper()
 
 
 def _normalize(entry):
@@ -56,9 +68,17 @@ def _normalize(entry):
     typ = str(entry.get("type", "")).strip() or "other"
     url = str(entry.get("url", "")).strip().rstrip("/")
     enabled = bool(entry.get("enabled", True))
-    created = entry.get("created", int(__import__("time").time()))
+    token = str(entry.get("token") or "").strip()
+    created = entry.get("created", int(time.time()))
     return {"name": name, "type": typ, "url": url, "enabled": enabled,
-            "created": int(created)}
+            "token": token, "created": int(created)}
+
+
+def public(entry):
+    """An entry as the API may show it: the token replaced by has_token."""
+    out = {k: v for k, v in entry.items() if k != "token"}
+    out["has_token"] = bool(entry.get("token"))
+    return out
 
 
 def _load_file():
@@ -77,7 +97,13 @@ def _persist(entries):
     path = Path(SERVICE_REGISTRY_FILE)
     if path.parent and str(path.parent) != ".":
         path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(entries, indent=2))
+    # The file holds every backend's token: write it owner-only, atomically.
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(entries, indent=2))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 
 def load():
@@ -124,7 +150,7 @@ def get(name):
     return None
 
 
-def add(name, url, type="other", enabled=True):
+def add(name, url, type="other", enabled=True, token=""):
     """Add an entry, persist it, and return the new entry."""
     global _cache
     name = name.strip()
@@ -134,8 +160,9 @@ def add(name, url, type="other", enabled=True):
         raise ValueError(f"A service named '{name}' already exists")
     url = _validate_url(url)
     type = (type or "other").strip().lower() or "other"
+    token = _validate_token(token)
     entry = {"name": name, "type": type, "url": url, "enabled": bool(enabled),
-             "created": int(__import__("time").time())}
+             "token": token, "created": int(time.time())}
     with _LOCK:
         entries = load()
         entries.append(entry)
@@ -144,8 +171,11 @@ def add(name, url, type="other", enabled=True):
     return entry
 
 
-def update(old_name, url=None, type=None, enabled=None, name=None):
-    """Update an entry (optionally renaming it), persist it, and return it."""
+def update(old_name, url=None, type=None, enabled=None, name=None, token=None):
+    """Update an entry (optionally renaming it), persist it, and return it.
+
+    token=None keeps the stored token; a string replaces it ("" clears it).
+    """
     global _cache
     entry = get(old_name)
     if not entry:
@@ -163,6 +193,8 @@ def update(old_name, url=None, type=None, enabled=None, name=None):
         entry["type"] = (type or "other").strip().lower() or "other"
     if enabled is not None:
         entry["enabled"] = bool(enabled)
+    if token is not None:
+        entry["token"] = _validate_token(token)
     with _LOCK:
         entries = load()
         entries = [_normalize(e) if e["name"] != old_name else entry for e in entries]
@@ -190,3 +222,18 @@ def _validate_url(url):
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Invalid URL: {url}")
     return url
+
+
+def _validate_token(token):
+    if token is None:
+        token = ""
+    if not isinstance(token, str):
+        raise ValueError("Token must be a string")
+    token = token.strip()
+    if not token:
+        return ""  # allowed: a backend running with ALLOW_NO_AUTH=true
+    if len(token) < MIN_TOKEN_LENGTH:
+        raise ValueError(f"Token must be at least {MIN_TOKEN_LENGTH} characters")
+    if not _TOKEN_RE.match(token):
+        raise ValueError("Token must be printable ASCII without spaces")
+    return token

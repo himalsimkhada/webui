@@ -98,3 +98,54 @@ def test_remove(reg):
     assert reg.get("a") is None
     # remove is idempotent
     reg.remove("a")
+
+
+TOKEN = "k" * 64
+
+
+def test_seed_takes_tokens_from_env(reg, monkeypatch):
+    monkeypatch.setenv("PORTAL_MODULES", "nginx=http://a:1,bind-eu=http://b:2,other=http://c:3")
+    monkeypatch.setenv("PORTAL_TOKEN_NGINX", TOKEN)
+    monkeypatch.setenv("PORTAL_TOKEN_BIND_EU", "b" * 40)
+    tokens = {e["name"]: e["token"] for e in reg.load()}
+    assert tokens == {"nginx": TOKEN, "bind-eu": "b" * 40, "other": ""}
+
+
+def test_add_with_token_and_public_view_hides_it(reg):
+    e = reg.add("a", "http://x:1", token=TOKEN)
+    assert e["token"] == TOKEN
+    pub = reg.public(e)
+    assert "token" not in pub
+    assert pub["has_token"] is True
+    assert reg.public(reg.add("b", "http://y:2"))["has_token"] is False
+
+
+@pytest.mark.parametrize("bad", ["short", "x" * 31, "a" * 20 + " " + "b" * 20, "é" * 40, 12345])
+def test_bad_tokens_are_rejected(reg, bad):
+    with pytest.raises(ValueError):
+        reg.add("a", "http://x:1", token=bad)
+
+
+def test_update_token_keep_replace_clear(reg):
+    reg.add("a", "http://x:1", token=TOKEN)
+    reg.update("a", url="http://y:2")              # token omitted: kept
+    assert reg.get("a")["token"] == TOKEN
+    reg.update("a", token="n" * 40)
+    assert reg.get("a")["token"] == "n" * 40
+    reg.update("a", token="")
+    assert reg.get("a")["token"] == ""
+
+
+def test_registry_file_is_owner_only(reg, tmp_path):
+    reg.add("a", "http://x:1", token=TOKEN)
+    path = tmp_path / "services.json"
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    reg.reset()
+    assert reg.get("a")["token"] == TOKEN       # survived a reload
+    assert not (tmp_path / "services.json.tmp").exists()
+
+
+def test_old_files_without_tokens_still_load(reg, tmp_path):
+    (tmp_path / "services.json").write_text('[{"name": "a", "url": "http://x:1"}]')
+    reg.reset()
+    assert reg.get("a")["token"] == ""

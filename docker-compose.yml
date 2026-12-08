@@ -16,6 +16,9 @@ services:
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       PORTAL_MODULES: ${PORTAL_MODULES:-nginx=http://host.docker.internal:8400,bind=http://host.docker.internal:5000}
       BACKEND_TIMEOUT: ${BACKEND_TIMEOUT:-30}
+      # Backend API tokens for the first registry seed only (see .env.example).
+      PORTAL_TOKEN_NGINX: ${PORTAL_TOKEN_NGINX:-}
+      PORTAL_TOKEN_BIND: ${PORTAL_TOKEN_BIND:-}
       SERVICE_NAME: webui
       SERVICE_REGISTRY_FILE: /data/services.json
     volumes:

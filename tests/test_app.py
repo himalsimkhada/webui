@@ -25,6 +25,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("PORTAL_MODULES", "")
     registry.reset()
     backends.sync_modules()
+    # Never probe real hosts for the token check.
+    monkeypatch.setattr(backends, "check_auth", lambda name: "ok")
     c = a.app.test_client()
     # The frontend sends this on every request (CSRF guard); tests do too.
     c.environ_base["HTTP_X_WEBUI_REQUEST"] = "1"
@@ -195,6 +197,61 @@ def test_services_delete(client):
     assert client.get("/api/services").get_json()["data"] == []
 
 
+def test_services_never_return_the_token(client, monkeypatch):
+    monkeypatch.setattr(backends, "health",
+                        lambda name: {"ok": True, "online": True, "ready": True})
+    _login(client)
+    token = "k" * 64
+    r = client.post("/api/services", json={"name": "a", "url": "http://x:1", "token": token})
+    assert r.status_code == 200
+    assert "token" not in r.get_json()["data"]
+    assert r.get_json()["data"]["has_token"] is True
+    svc = client.get("/api/services").get_json()["data"][0]
+    assert "token" not in svc and svc["has_token"] is True
+    assert svc["auth"] == "ok"
+    assert token not in client.get("/api/services").get_data(as_text=True)
+    assert token not in client.get("/api/modules").get_data(as_text=True)
+    r = client.put("/api/services/a", json={"url": "http://y:2"})
+    assert token not in r.get_data(as_text=True)
+    assert registry.get("a")["token"] == token   # kept when omitted
+    assert backends._TOKENS["a"] == token
+
+
+def test_services_short_token_rejected(client):
+    _login(client)
+    r = client.post("/api/services", json={"name": "a", "url": "http://x:1", "token": "short"})
+    assert r.status_code == 400
+    assert "32 characters" in r.get_json()["error"]
+
+
+def test_services_auth_state_reported(client, monkeypatch):
+    monkeypatch.setattr(backends, "health",
+                        lambda name: {"ok": True, "online": True, "ready": True})
+    monkeypatch.setattr(backends, "check_auth", lambda name: "invalid")
+    _login(client)
+    client.post("/api/services", json={"name": "a", "url": "http://x:1"})
+    d = client.post("/api/services/a/test", json={}).get_json()["data"]
+    assert d["auth"] == "invalid"
+
+
+def test_services_offline_skips_auth_check(client, monkeypatch):
+    monkeypatch.setattr(backends, "health",
+                        lambda name: {"ok": False, "online": False, "ready": False, "error": "down"})
+    def no_auth_check(name):
+        raise AssertionError("check_auth must not run for offline services")
+    monkeypatch.setattr(backends, "check_auth", no_auth_check)
+    _login(client)
+    client.post("/api/services", json={"name": "a", "url": "http://x:1"})
+    svc = client.get("/api/services").get_json()["data"][0]
+    assert svc["online"] is False and "auth" not in svc
+
+
+def test_backend_login_routes_are_gone(client):
+    _login(client)
+    assert client.get("/api/module/x/auth").status_code == 404
+    assert client.post("/api/module/x/login", json={}).status_code == 404
+
+
 def test_services_test_probe(client, monkeypatch):
     monkeypatch.setattr(backends, "health",
                         lambda name: {"ok": True, "online": True, "ready": True})
@@ -229,6 +286,17 @@ def test_proxy_passthrough_error_status(client, monkeypatch):
     r = client.get("/api/module/x/proxy/api/whatever")
     assert r.status_code == 404
     assert r.get_json()["error"] == "nope"
+
+
+def test_proxy_backend_401_does_not_end_the_portal_session(client, monkeypatch):
+    monkeypatch.setattr(backends, "MODULES", {"x": "http://b:1"})
+    monkeypatch.setattr(backends, "call",
+                        lambda *a, **k: FakeResp(401, data={"ok": False, "error": "Unauthorized"}))
+    _login(client)
+    r = client.get("/api/module/x/proxy/api/status")
+    assert r.status_code == 502
+    assert "rejected the API token" in r.get_json()["error"]
+    assert client.get("/api/session").get_json()["data"]["auth"] is True
 
 
 def test_proxy_unknown_module(client, monkeypatch):

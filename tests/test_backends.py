@@ -1,4 +1,4 @@
-"""Tests for the backend client (facade proxy + auto-login)."""
+"""Tests for the backend client (facade proxy with per-backend tokens)."""
 import os
 import sys
 
@@ -7,6 +7,9 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import backends  # noqa: E402
+
+TOKEN = "k" * 64
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
 
 
 class FakeResponse:
@@ -27,7 +30,7 @@ class FakeSession:
         self.calls = []
 
     def request(self, method, url, **kw):
-        self.calls.append((method, url))
+        self.calls.append((method, url, kw.get("headers") or {}))
         return self.responses.pop(0)
 
     def post(self, url, **kw):
@@ -39,12 +42,13 @@ class FakeSession:
 
 @pytest.fixture()
 def modules(monkeypatch):
-    old = dict(backends.MODULES)
-    backends.MODULES.clear()
-    backends.MODULES.update({"fake": "http://backend:8400"})
+    old, old_tokens = dict(backends.MODULES), dict(backends._TOKENS)
+    backends.sync_modules([{"name": "fake", "url": "http://backend:8400", "token": TOKEN}])
     yield backends.MODULES
     backends.MODULES.clear()
     backends.MODULES.update(old)
+    backends._TOKENS.clear()
+    backends._TOKENS.update(old_tokens)
 
 
 def test_module_names(modules):
@@ -69,42 +73,84 @@ def test_health_offline(modules, monkeypatch):
     assert h["online"] is False
 
 
-def test_call_autologin_once_on_401(modules, monkeypatch):
-    sess = FakeSession([
-        FakeResponse(401, data={"ok": False, "error": "Unauthorized"}),
-        FakeResponse(200, data={"ok": True, "data": {"v": 1}}),
-    ])
-    monkeypatch.setattr(backends, "_session", lambda name: sess)
-    monkeypatch.setattr(backends, "_login", lambda name: True)
-    backends.WEBUI_PASSWORD = "pw"
+def test_health_non_200_is_offline(modules, monkeypatch):
+    monkeypatch.setattr(backends, "_session", lambda name: FakeSession(
+        [FakeResponse(502, "bad gateway", ctype="text/plain")]))
+    h = backends.health("fake")
+    assert h["online"] is False
+    assert "502" in h["error"]
 
+
+def test_health_sends_no_token(modules, monkeypatch):
+    sess = FakeSession([FakeResponse(200, "ok\n", ctype="text/plain")])
+    monkeypatch.setattr(backends, "_session", lambda name: sess)
+    backends.health("fake")
+    assert sess.calls[0][2] == {}
+
+
+def test_call_sends_bearer_token(modules, monkeypatch):
+    sess = FakeSession([FakeResponse(200, data={"ok": True, "data": {"v": 1}})])
+    monkeypatch.setattr(backends, "_session", lambda name: sess)
     resp = backends.call("fake", "GET", "api/status")
     assert resp.status_code == 200
-    assert len(sess.calls) == 2  # one 401, one retry
+    assert sess.calls == [("GET", "http://backend:8400/api/status", AUTH)]
 
 
-def test_call_no_login_without_password(modules, monkeypatch):
-    sess = FakeSession([FakeResponse(401, data={"ok": False})])
+def test_call_passes_401_through_without_retry(modules, monkeypatch):
+    sess = FakeSession([FakeResponse(401, data={"ok": False, "error": "Unauthorized"})])
     monkeypatch.setattr(backends, "_session", lambda name: sess)
-    monkeypatch.setattr(backends, "_login", lambda name: False)
-    backends.WEBUI_PASSWORD = ""
-    resp = backends.call("fake", "GET", "x")
-    assert resp.status_code == 401
+    assert backends.call("fake", "GET", "x").status_code == 401
     assert len(sess.calls) == 1
 
 
-def test_call_unknown_module(monkeypatch):
-    backends.WEBUI_PASSWORD = ""
+def test_call_without_token_sends_no_header(modules, monkeypatch):
+    backends.sync_modules([{"name": "fake", "url": "http://backend:8400", "token": ""}])
+    sess = FakeSession([FakeResponse(200, data={"ok": True})])
+    monkeypatch.setattr(backends, "_session", lambda name: sess)
+    backends.call("fake", "GET", "x")
+    assert "Authorization" not in sess.calls[0][2]
+
+
+def test_disabled_service_is_not_a_module(modules):
+    backends.sync_modules([{"name": "off", "url": "http://b:1", "token": TOKEN, "enabled": False}])
+    assert backends.module_names() == []
+    assert backends._TOKENS == {}
+
+
+def test_call_unknown_module():
     with pytest.raises(backends.BackendError):
         backends.call("nope", "GET", "x")
 
 
-def test_raw_metrics_applies_login(modules, monkeypatch):
-    sess = FakeSession([
-        FakeResponse(401, data={"ok": False}),
-        FakeResponse(200, "# metric 1", ctype="text/plain"),
-    ])
+def test_raw_metrics_sends_token(modules, monkeypatch):
+    sess = FakeSession([FakeResponse(200, "# metric 1", ctype="text/plain")])
     monkeypatch.setattr(backends, "_session", lambda name: sess)
-    monkeypatch.setattr(backends, "_login", lambda name: True)
-    backends.WEBUI_PASSWORD = "pw"
     assert backends.raw_metrics("fake") == "# metric 1"
+    assert sess.calls[0][2] == AUTH
+
+
+def test_raw_metrics_bad_token_is_explained(modules, monkeypatch):
+    monkeypatch.setattr(backends, "_session", lambda name: FakeSession([FakeResponse(401)]))
+    with pytest.raises(backends.BackendError, match="rejected the API token"):
+        backends.raw_metrics("fake")
+
+
+@pytest.mark.parametrize("code,state", [
+    (200, "ok"), (401, "invalid"), (403, "invalid"), (503, "unconfigured"), (500, "error"),
+    (404, "error"),
+])
+def test_check_auth_states(modules, monkeypatch, code, state):
+    sess = FakeSession([FakeResponse(code, ctype="text/plain")])
+    monkeypatch.setattr(backends, "_session", lambda name: sess)
+    assert backends.check_auth("fake") == state
+    assert sess.calls[0][1] == "http://backend:8400/api/auth/check"
+    assert sess.calls[0][2] == AUTH
+
+
+def test_check_auth_unreachable(modules, monkeypatch):
+    sess = FakeSession([])
+    def boom(*a, **k):
+        raise backends.requests.RequestException("conn refused")
+    monkeypatch.setattr(sess, "get", boom)
+    monkeypatch.setattr(backends, "_session", lambda name: sess)
+    assert backends.check_auth("fake") == "error"

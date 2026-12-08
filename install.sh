@@ -138,8 +138,7 @@ random_secret() {
 
 ask_password() {
   # Accepts WEBUI_PASSWORD from the environment (headless runs) or prompts.
-  # IMPORTANT: use the SAME value as the backends you want the facade to log
-  # into automatically (nginx-webui, bind9-webui share WEBUI_PASSWORD).
+  # This password is for the portal only; backends use their own API tokens.
   if [ -z "${WEBUI_PASSWORD:-}" ]; then
     WEBUI_PASSWORD=""
     while [ -z "$WEBUI_PASSWORD" ]; do
@@ -158,6 +157,27 @@ ask_password() {
     ok "Using WEBUI_PASSWORD from the environment"
   fi
   SECRET_KEY="$(random_secret)"
+}
+
+portal_token_lines() {
+  # Backend installers that launch this one pass their API token as
+  # PORTAL_TOKEN_NGINX / PORTAL_TOKEN_BIND, so the first registry seed is
+  # already connected. Only the first run seeds; later, use the Services page.
+  local var
+  for var in PORTAL_TOKEN_NGINX PORTAL_TOKEN_BIND; do
+    if [ -n "${!var:-}" ]; then
+      echo "$var=${!var}"
+    fi
+  done
+}
+
+token_hint() {
+  if [ -z "${PORTAL_TOKEN_NGINX:-}${PORTAL_TOKEN_BIND:-}" ]; then
+    info "Next: open the Services page and paste each backend's API token"
+    echo "    (the backend installers print it; it is API_TOKEN in their .env)."
+  else
+    ok "The backend that launched this installer is already connected with its token."
+  fi
 }
 
 write_env_file() {
@@ -228,12 +248,14 @@ WEBUI_PASSWORD=$WEBUI_PASSWORD
 SECRET_KEY=$SECRET_KEY
 WEBUI_PORT=8080
 BACKEND_TIMEOUT=30
+$(portal_token_lines)
 EOF
 
   info "Starting the admin facade container (pulls the image on first run)"
   docker compose up -d
   ok "Deployed. Open http://localhost:8080"
   ok "The facade proxies the backends on 8400 (nginx-webui) and 5000 (bind9-webui)."
+  token_hint
 }
 
 # ── Mode 2: Manual (all on host) ─────────────────────────────────────────
@@ -256,6 +278,7 @@ SERVICE_REGISTRY_FILE=$DIR/services.json
 WEBUI_PASSWORD=$WEBUI_PASSWORD
 SECRET_KEY=$SECRET_KEY
 BACKEND_TIMEOUT=30
+$(portal_token_lines)
 EOF
   sudo chmod 600 "$envout"
 

@@ -23,8 +23,8 @@ def _env_flag(name):
 
 
 # Password gate. Logging in here gives control of every backend (the facade
-# logs in to them with the shared password), so with no WEBUI_PASSWORD the API
-# refuses requests unless ALLOW_NO_AUTH=true is set on purpose.
+# holds each backend's API token), so with no WEBUI_PASSWORD the API refuses
+# requests unless ALLOW_NO_AUTH=true is set on purpose.
 WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
 ALLOW_NO_AUTH = _env_flag("ALLOW_NO_AUTH")
 
@@ -303,19 +303,7 @@ def api_services():
     if request.method == "GET":
         out = []
         for e in backends.entries():
-            svc = {"name": e["name"], "type": e.get("type", "other"),
-                   "url": e["url"], "enabled": e.get("enabled", True),
-                   "created": e.get("created")}
-            if svc["enabled"]:
-                h = backends.health(e["name"])
-                svc["online"] = h.get("online", False)
-                svc["ready"] = h.get("ready", False)
-                if h.get("error"):
-                    svc["error"] = h["error"]
-            else:
-                svc["online"] = False
-                svc["ready"] = False
-            out.append(svc)
+            out.append(_service_status(e))
         return _ok(out)
     body = request.get_json(silent=True) or {}
     if not backends.valid_name(body.get("name", "")):
@@ -325,11 +313,12 @@ def api_services():
             body["name"], body.get("url", ""),
             type=body.get("type", "other"),
             enabled=body.get("enabled", True),
+            token=body.get("token", ""),
         )
     except ValueError as e:
         return _err(str(e))
     backends.sync_modules()
-    return _ok(entry, msg="Service added")
+    return _ok(registry.public(entry), msg="Service added")
 
 
 @app.route("/api/services/<name>", methods=["PUT", "DELETE"])
@@ -351,11 +340,12 @@ def api_service(name):
             type=body.get("type"),
             enabled=body.get("enabled"),
             name=body.get("name") or None,
+            token=body.get("token"),  # omitted = keep the stored token
         )
     except ValueError as e:
         return _err(str(e))
     backends.sync_modules()
-    return _ok(entry, msg="Service updated")
+    return _ok(registry.public(entry), msg="Service updated")
 
 
 @app.route("/api/services/<name>/test", methods=["POST"])
@@ -363,29 +353,27 @@ def api_service_test(name):
     entry = registry.get(name)
     if not entry:
         return _err("Unknown service")
-    h = backends.health(name)
-    entry = dict(entry)
-    entry["online"] = h.get("online", False)
-    entry["ready"] = h.get("ready", False)
+    return _ok(_service_status(entry))
+
+
+def _service_status(entry):
+    """A registry entry for the API (no token) with live health and auth state.
+
+    auth is 'ok', 'invalid' (wrong token), 'unconfigured' (the backend has no
+    API_TOKEN) or 'error'; only probed when the backend is online.
+    """
+    svc = registry.public(entry)
+    if not svc["enabled"]:
+        svc.update(online=False, ready=False)
+        return svc
+    h = backends.health(entry["name"])
+    svc["online"] = h.get("online", False)
+    svc["ready"] = h.get("ready", False)
     if h.get("error"):
-        entry["error"] = h["error"]
-    return _ok(entry)
-
-
-@app.route("/api/module/<name>/auth")
-def api_module_auth(name):
-    try:
-        return _ok(backends.auth_state(name))
-    except backends.BackendError as e:
-        return _err(str(e))
-
-
-@app.route("/api/module/<name>/login", methods=["POST"])
-def api_module_login(name):
-    try:
-        return _ok({"authenticated": backends._login(name)})
-    except backends.BackendError as e:
-        return _err(str(e))
+        svc["error"] = h["error"]
+    if svc["online"]:
+        svc["auth"] = backends.check_auth(entry["name"])
+    return svc
 
 
 @app.route("/api/module/<name>/metrics")
@@ -432,6 +420,10 @@ def api_module_proxy(name, subpath):
         )
     except backends.BackendError as e:
         return _err(str(e))
+    # A backend 401 means its token is wrong, not that the portal session
+    # ended: passing the 401 on would send the browser back to the login page.
+    if resp.status_code == 401:
+        return _err(f"{name} rejected the API token; update it on the Services page", code=502)
     ctype = resp.headers.get("Content-Type", "")
     if "application/json" in ctype:
         try:

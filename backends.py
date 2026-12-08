@@ -1,9 +1,10 @@
 """Port-based backend client for the admin UI.
 
 The admin UI is a facade: it proxies /api requests to each registered module
-(nginx-webui, bind9-webui, ...) over HTTP ports. Backends share the same
-WEBUI_PASSWORD, so the facade logs in on its own session when a backend
-returns 401 and retries once.
+(nginx-webui, bind9-webui, ...) over HTTP ports. Each backend has its own
+API token, stored with the service in the registry and sent as
+`Authorization: Bearer <token>` on every request. People log in to the
+portal only; the backends have no login of their own.
 
 Modules are defined by the persistent service registry (registry.py), which
 is seeded from PORTAL_MODULES on first run.
@@ -14,22 +15,24 @@ import re
 import requests
 import registry
 
-WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
 # Zone/config saves validate with named-checkzone / named-checkconf and then
 # reload, which can take several seconds. Too short a timeout reports a
 # failure for a change that actually went through (and a retry duplicates it).
 BACKEND_TIMEOUT = float(os.environ.get("BACKEND_TIMEOUT", "30"))
 
-MODULES = {}
+MODULES = {}   # name -> base url, enabled services only
+_TOKENS = {}   # name -> API token ("" = none)
 _sessions = {}
 
 
 def sync_modules(entries=None):
     """Rebuild the enabled module map from registry entries."""
     MODULES.clear()
+    _TOKENS.clear()
     for e in (entries if entries is not None else registry.load()):
         if e.get("enabled", True) and e.get("url"):
             MODULES[e["name"]] = e["url"]
+            _TOKENS[e["name"]] = e.get("token", "")
 
 
 def entries():
@@ -41,7 +44,7 @@ sync_modules()
 
 
 class BackendError(Exception):
-    """Raised when a backend cannot be reached or refuses to authenticate."""
+    """Raised when a backend cannot be reached."""
 
 
 def module_names():
@@ -56,96 +59,76 @@ def _session(name):
     return _sessions.setdefault(name, requests.Session())
 
 
-def _login(name):
-    """Authenticate this facade against a backend using the shared password."""
-    if not WEBUI_PASSWORD:
-        return False
-    try:
-        r = _session(name).post(
-            MODULES[name] + "/api/login",
-            json={"password": WEBUI_PASSWORD, "remember": False},
-            timeout=BACKEND_TIMEOUT,
-        )
-        return r.status_code == 200
-    except requests.RequestException:
-        return False
-
-
-def auth_state(name):
-    """Ask a backend whether it requires auth and whether we are logged in."""
-    if name not in MODULES:
-        raise BackendError(f"Unknown module '{name}'")
-    try:
-        r = _session(name).get(MODULES[name] + "/api/session", timeout=BACKEND_TIMEOUT)
-        if r.status_code == 200:
-            data = r.json().get("data", {})
-            return {
-                "ok": True,
-                "auth_required": bool(data.get("auth_required")),
-                "authenticated": bool(data.get("auth")),
-            }
-        return {"ok": True, "auth_required": True, "authenticated": False}
-    except requests.RequestException as e:
-        return {"ok": False, "error": str(e)}
+def _auth_headers(name):
+    token = _TOKENS.get(name, "")
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 def health(name):
-    """Probe a backend: try /healthz first, fall back to /api/session."""
+    """Probe a backend's open /healthz endpoint (no token needed)."""
     if name not in MODULES:
         raise BackendError(f"Unknown module '{name}'")
-    url = MODULES[name]
     try:
-        r = _session(name).get(url + "/healthz", timeout=2.0)
-        if r.status_code == 200:
-            return {"ok": True, "online": True, "ready": "not ready" not in r.text.lower(),
-                    "endpoint": "/healthz", "code": r.status_code}
-    except requests.RequestException:
-        pass
-    try:
-        r = _session(name).get(url + "/api/session", timeout=2.0)
-        return {"ok": True, "online": r.status_code == 200, "ready": True,
-                "endpoint": "/api/session", "code": r.status_code}
+        r = _session(name).get(MODULES[name] + "/healthz", timeout=2.0)
     except requests.RequestException as e:
         return {"ok": False, "online": False, "ready": False, "error": str(e)}
+    online = r.status_code == 200
+    out = {"ok": True, "online": online, "ready": online and "not ready" not in r.text.lower(),
+           "endpoint": "/healthz", "code": r.status_code}
+    if not online:
+        out["error"] = f"/healthz returned HTTP {r.status_code}"
+    return out
+
+
+def check_auth(name):
+    """Whether the stored token works: 'ok', 'invalid', 'unconfigured' or 'error'.
+
+    'unconfigured' means the backend itself has no usable API_TOKEN (it answers
+    503). 'error' covers anything else, such as a backend too old to have
+    /api/auth/check (it answers 404).
+    """
+    if name not in MODULES:
+        raise BackendError(f"Unknown module '{name}'")
+    try:
+        r = _session(name).get(MODULES[name] + "/api/auth/check", headers=_auth_headers(name),
+                               timeout=5.0)
+    except requests.RequestException:
+        return "error"
+    if r.status_code == 200:
+        return "ok"
+    if r.status_code in (401, 403):
+        return "invalid"
+    if r.status_code == 503:
+        return "unconfigured"
+    return "error"
 
 
 def raw_metrics(name):
     """Fetch the Prometheus /metrics text of a backend."""
     if name not in MODULES:
         raise BackendError(f"Unknown module '{name}'")
-    url = MODULES[name]
-    sess = _session(name)
     try:
-        r = sess.get(url + "/metrics", timeout=BACKEND_TIMEOUT)
+        r = _session(name).get(MODULES[name] + "/metrics", headers=_auth_headers(name),
+                               timeout=BACKEND_TIMEOUT)
     except requests.RequestException as e:
         raise BackendError(f"{name} unreachable: {e}")
-    if r.status_code == 401 and WEBUI_PASSWORD and _login(name):
-        r = sess.get(url + "/metrics", timeout=BACKEND_TIMEOUT)
-    if r.status_code == 401:
-        raise BackendError(f"{name} requires a login; set WEBUI_PASSWORD")
+    if r.status_code in (401, 403):
+        raise BackendError(f"{name} rejected the API token; update it on the Services page")
     if r.status_code != 200:
         raise BackendError(f"{name} /metrics returned HTTP {r.status_code}")
     return r.text
 
 
 def call(name, method, path, params=None, json_body=None, form=None, files=None):
-    """Proxy a request to a backend, auto-logging in on a single 401."""
+    """Proxy a request to a backend with its API token."""
     if name not in MODULES:
         raise BackendError(f"Unknown module '{name}'")
     url = MODULES[name] + "/" + path.lstrip("/")
-    sess = _session(name)
-
-    def _do():
-        return sess.request(
-            method, url, params=params, json=json_body, data=form, files=files,
-            timeout=BACKEND_TIMEOUT,
-        )
-
     try:
-        resp = _do()
-        if resp.status_code == 401 and WEBUI_PASSWORD and _login(name):
-            resp = _do()
-        return resp
+        return _session(name).request(
+            method, url, params=params, json=json_body, data=form, files=files,
+            headers=_auth_headers(name), timeout=BACKEND_TIMEOUT,
+        )
     except requests.RequestException as e:
         raise BackendError(f"{name} unreachable: {e}")
 

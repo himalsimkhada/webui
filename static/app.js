@@ -346,6 +346,18 @@ async function loadServicesSilently() {
   try { SERVICES = (await api("/api/services")).data || []; } catch (e) {}
 }
 
+// Token state from /api/services ("auth" is only set for online services).
+const AUTH_LABELS = {
+  invalid: ["token rejected", "The backend refused the saved token. Paste its API_TOKEN under Edit."],
+  unconfigured: ["backend has no token", "The backend has no API_TOKEN set, so it refuses every request."],
+  error: ["token check failed", "Could not check the token (backend error)."],
+};
+
+function authBadge(s) {
+  const label = AUTH_LABELS[s.auth];
+  return label ? ` <span class="badge red" title="${esc(label[1])}">${esc(label[0])}</span>` : "";
+}
+
 async function loadServices() {
   try {
     SERVICES = (await api("/api/services")).data || [];
@@ -359,7 +371,7 @@ async function loadServices() {
         <td><b>${esc(s.name)}</b></td>
         <td><span class="badge type-badge">${esc(s.type)}</span></td>
         <td class="small-text">${esc(s.url)}</td>
-        <td><span class="badge ${cls}" title="${esc(s.error || "")}">${status}</span></td>
+        <td><span class="badge ${cls}" title="${esc(s.error || "")}">${status}</span>${authBadge(s)}</td>
         <td class="btn-row" style="margin:0">
           ${manage ? `<button class="secondary" onclick="openModule(${jsArg(s.name)},${jsArg(s.type)})">Manage</button>` : ""}
           <button class="secondary" onclick="openEditService(${jsArg(s.name)})">Edit</button>
@@ -444,6 +456,13 @@ function svcForm(svc) {
         </div>
       </div>
       ${edit ? `<label class="svc-check"><input type="checkbox" id="svc-enabled" ${svc.enabled ? "checked" : ""}> Enabled</label>` : ""}
+      <div class="field">
+        <label>API token</label>
+        <input id="svc-token" type="password" autocomplete="off" spellcheck="false"
+          placeholder="${edit && svc.has_token ? "saved; leave empty to keep it" : "the backend's API_TOKEN"}">
+        <span class="svc-hint">Printed by the backend's installer (API_TOKEN in its .env). Stored here, never shown again.</span>
+      </div>
+      ${edit && svc.has_token ? `<label class="svc-check"><input type="checkbox" id="svc-token-clear"> Remove the saved token</label>` : ""}
       <div class="url-preview">It will connect to <code id="svc-preview"></code></div>
       <div id="svc-form-error" class="status-error hidden"></div>
       <div class="modal-actions">
@@ -480,7 +499,8 @@ async function addService() {
   let url = scheme + "://" + host;
   if (port) url += ":" + port;
   try {
-    await api("/api/services", { method: "POST", body: JSON.stringify({ name, type, url }) });
+    const token = $("svc-token").value.trim();
+    await api("/api/services", { method: "POST", body: JSON.stringify({ name, type, url, token }) });
     toast("Service registered");
     closeModal();
     loadServices();
@@ -501,10 +521,16 @@ async function updateService(name) {
   const scheme = $("svc-scheme").dataset.val || "http";
   let url = scheme + "://" + host;
   if (port) url += ":" + port;
+  const body = { name: newName, type, url, enabled: $("svc-enabled").checked };
+  // Omitting token keeps the saved one; "" removes it.
+  const token = $("svc-token").value.trim();
+  const clear = $("svc-token-clear");
+  if (token) body.token = token;
+  else if (clear && clear.checked) body.token = "";
   try {
     const res = await api("/api/services/" + encodeURIComponent(name), {
       method: "PUT",
-      body: JSON.stringify({ name: newName, type, url, enabled: $("svc-enabled").checked }),
+      body: JSON.stringify(body),
     });
     const actual = (res.data && res.data.name) || name;
     toast(actual !== name ? "Renamed to " + actual : "Service updated");
@@ -540,7 +566,9 @@ async function deleteService(name) {
 async function testService(name) {
   try {
     const d = (await api("/api/services/" + encodeURIComponent(name) + "/test", { method: "POST", body: "{}" })).data;
-    toast(name + " : " + (d.online ? "online" : "offline") + (d.error ? " — " + d.error : ""));
+    const label = AUTH_LABELS[d.auth];
+    toast(name + " : " + (d.online ? "online" : "offline") + (d.error ? " — " + d.error : "") +
+          (label ? " — " + label[0] : ""), d.online && !label);
     loadServices();
   } catch (e) { toast(e.message, false); }
 }

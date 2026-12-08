@@ -56,6 +56,15 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/webui/main/install.sh
 
 ---
 
+> **Upgrading from 1.x:** backends no longer share `WEBUI_PASSWORD`. Each
+> one has its own API token. Update the portal and the backends, re-run each
+> backend's `install.sh` (it prints the token), and paste each token into the
+> service under *Services → Edit*. Until you do, those services show
+> `token rejected` or `backend has no token`. `WEBUI_PASSWORD` remains the
+> password for logging in to the portal itself.
+
+---
+
 ## Table of Contents
 
 - [Why webui?](#why-webui)
@@ -81,7 +90,7 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/webui/main/install.sh
 Self-hosting usually means one dashboard per service, each with its own port,
 its own login and its own look. This project collapses that into **one portal**:
 register your backend services (nginx, BIND9, anything with the same API shape),
-and the facade proxies them into a single UI behind one shared password.
+and the facade proxies them into a single UI behind one login.
 
 The backends stay yours — this portal just makes logging into and browsing them
 pleasant.
@@ -93,13 +102,13 @@ pleasant.
 | | |
 |---|---|
 | **Single admin console** | One login, one dashboard, one port. A *Services* page shows every registered backend with live health/ready probes and working proxy links. |
-| **Service registry (UI-managed)** | Add/remove/enable backends from the *Services* page (name + type + URL + port). Multiple instances of the same type are supported (e.g. one nginx per server). Stored in a small JSON file, seeded from `PORTAL_MODULES`. |
-| **Port-based facade** | `/api/module/<name>/proxy/<path>` forwards to a backend and auto-logs-in using the shared `WEBUI_PASSWORD` when a backend answers 401 — you never type the password twice. |
+| **Service registry (UI-managed)** | Add/remove/enable backends from the *Services* page (name + type + URL + port + API token). Multiple instances of the same type are supported (e.g. one nginx per server). Stored in a small owner-only JSON file, seeded from `PORTAL_MODULES`. |
+| **Port-based facade** | `/api/module/<name>/proxy/<path>` forwards to a backend with that backend's own API token (`Authorization: Bearer`). Tokens stay on the server and are never sent to the browser. |
 | **Full nginx dashboard** | The *Nginx* page browses/edits config files, manages sites (create reverse-proxy sites, edit, enable/disable, delete), runs `nginx -t` and reload — fed by the `nginx-webui` backend. |
 | **Full BIND9 dashboard** | The *BIND* page manages zones (add/edit/index zones, records, raw zone files, dig, host mapper, config files), rndc controls and logs — fed by the `bind9-webui` backend. |
 | **Built-in metrics** | `/metrics`, `/healthz`, `/readyz` (Prometheus text, dependency-free) for this portal, plus aggregated backend metrics on the dashboard. |
 | **System status** | Host uptime, load, CPU cores, memory/swap/disk usage. |
-| **Access protection** | Shared password, 30-min *remember me* auto-logout, brute-force lockout (5 failures → 15 min), dark/light mode. |
+| **Access protection** | Portal password, per-backend API tokens kept server-side, 30-min *remember me* auto-logout, brute-force lockout (5 failures → 15 min), dark/light mode. |
 
 ---
 
@@ -127,7 +136,9 @@ You'll be asked which deployment you want:
   2) Manual   - admin facade installed directly on this machine
 ```
 
-Open http://localhost:8080 and log in with the password you chose.
+Open http://localhost:8080 and log in with the password you chose. Then, on
+the *Services* page, paste each backend's API token (its installer prints it).
+When a backend installer launches this one, that backend is connected already.
 
 > **Dry run first:** `./install.sh --check` reports what the installer detects
 > on your machine (distro, Docker + compose, python3) without changing a thing.
@@ -169,8 +180,9 @@ By hand:
 
 ```bash
 cp .env.example .env
-# edit .env: set WEBUI_PASSWORD (the backends must use the same one), a random
-# SECRET_KEY (openssl rand -hex 32) and PORTAL_MODULES (your backend URLs)
+# edit .env: set WEBUI_PASSWORD (for logging in to the portal), a random
+# SECRET_KEY (openssl rand -hex 32) and PORTAL_MODULES (your backend URLs);
+# then add each backend's API token on the Services page
 chmod 600 .env
 docker compose up -d
 ```
@@ -215,7 +227,8 @@ installed via `install.sh`):
 |----------|---------|---------|
 | `PORTAL_MODULES` | `nginx=http://host.docker.internal:8400,bind=http://host.docker.internal:5000` | Comma-separated `name=base_url` list that **seeds** the service registry on first run |
 | `SERVICE_REGISTRY_FILE` | `services.json` | Where registered services persist (a named volume `/data/services.json` in Docker) |
-| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Single shared password. **Every backend must use the same value** so the facade can log in automatically |
+| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Password for logging in to the portal (backends don't use it) |
+| `PORTAL_TOKEN_<NAME>` | *(empty)* | API token of a module seeded from `PORTAL_MODULES` (e.g. `PORTAL_TOKEN_NGINX`); first run only |
 | `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
 | `SECRET_KEY` | *(random per process)* | Secret used to sign the session cookie. Set a long random value so logins survive restarts |
 | `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated CIDRs whose `X-Forwarded-For` header is trusted for the login lockout |
@@ -229,8 +242,11 @@ installed via `install.sh`):
 The facade expects each backend to expose:
 
 - `/healthz`, `/readyz` — liveness/readiness probes (unauthenticated)
-- `/metrics` — Prometheus text metrics (auth-gated; the facade logs in for you)
-- `/api/*` — JSON API, `GET /api/session` to probe auth state, `POST /api/login` for login
+- `/metrics` — Prometheus text metrics, behind the token
+- `/api/*` — JSON API, behind the token
+
+Every request except the probes must carry `Authorization: Bearer <API_TOKEN>`;
+the facade adds it from the service's registry entry.
 
 The bundled backends match this out of the box:
 
@@ -243,9 +259,12 @@ The bundled backends match this out of the box:
 **only seeds the registry on first run** — after that, add services from the
 *Services* page in the UI, which persists them to `SERVICE_REGISTRY_FILE`.
 
-> **Important:** every backend should use the **same `WEBUI_PASSWORD`** so the
-> facade can log in automatically (server-to-server). The backend installers
-> prompt for it — enter the same value you gave the portal.
+> **API tokens:** each backend has its own `API_TOKEN`. Its installer generates
+> it, keeps it on re-runs and prints it. Paste it into the service's *API
+> token* field. The Services page flags a service whose token is rejected
+> (`token rejected`) or whose backend has no token set (`backend has no token`).
+> To rotate a token, change `API_TOKEN` on the backend, restart it and paste
+> the new value under *Edit*.
 
 ---
 
@@ -255,7 +274,9 @@ The bundled backends match this out of the box:
   interface by default, and logging in gives control of every backend. Allow
   only your admin network in the firewall, or put the portal behind a VPN or a
   TLS reverse proxy.
-- Authentication is a single shared password compared against the configured `WEBUI_PASSWORD` — nothing stored on disk, no user database.
+- Authentication is a single portal password compared against the configured `WEBUI_PASSWORD` — no user database. It is not shared with the backends.
+- Each backend has its own API token, stored in `SERVICE_REGISTRY_FILE` (mode 600) and sent only server-to-server. The API never returns it (services show `has_token` instead). A leaked token unlocks one backend, not all of them.
+- Tokens travel over plain HTTP unless the service URL is `https://`. For backends on other machines, use TLS or a private network.
 - Logging in to the portal gives control of every backend, so it refuses API requests when `WEBUI_PASSWORD` is empty (unless `ALLOW_NO_AUTH=true`).
 - Sessions use a signed `HttpOnly`, `SameSite=Lax` cookie. There is no fixed fallback `SECRET_KEY`: without one, a random key is used. **Brute-force lockout** (5 failed logins → 15 min block) uses the real client IP; `X-Forwarded-For` is only trusted from `TRUSTED_PROXIES`.
 - **CSRF protection:** every `POST`/`PUT`/`DELETE`/`PATCH` must send the header `X-Webui-Request: 1` (the bundled frontend always does). A malicious page can't add that header to a cross-site request, so it can't make a logged-in browser change anything. Scripts calling the API directly must send it too.
@@ -273,12 +294,10 @@ The bundled backends match this out of the box:
 | POST | `/api/login` | Login (shared password) |
 | POST | `/api/logout` | Logout |
 | GET | `/api/system` | Host status (uptime/load/mem/disk) |
-| GET · POST | `/api/services` | List / register backend services |
-| PUT · DELETE | `/api/services/<name>` | Update / remove a service |
+| GET · POST | `/api/services` | List / register backend services (POST body: `name`, `type`, `url`, `token`) |
+| PUT · DELETE | `/api/services/<name>` | Update / remove a service (omit `token` to keep it, `""` to remove it) |
 | POST | `/api/services/<name>/test` | Probe a service |
 | GET | `/api/modules` | Service health overview (with type + enabled) |
-| GET | `/api/module/<name>/auth` | Backend auth state |
-| POST | `/api/module/<name>/login` | Force backend login |
 | GET | `/api/module/<name>/metrics` | Backend metrics (raw Prometheus) |
 | GET | `/api/module/<name>/metrics/parsed` | Backend metrics (JSON gauges) |
 | *any* | `/api/module/<name>/proxy/<path>` | Reverse proxy to the backend |
@@ -298,7 +317,7 @@ pytest                      # full suite (registry, proxy, auth, probes)
 node --check static/app.js  # frontend syntax check
 ```
 
-The suite covers the service registry, proxy auto-login, auth + lockout,
+The suite covers the service registry, per-backend tokens, auth + lockout,
 system info, and the metrics/health probes. CI runs on GitHub Actions for every
 push and PR.
 
@@ -309,7 +328,7 @@ push and PR.
 ```
 webui/
 ├── app.py            # Flask facade — auth, dashboard, proxy, probes
-├── backends.py       # proxy client (auto-login), module map from the registry
+├── backends.py       # proxy client (bearer tokens), module map from the registry
 ├── registry.py       # persistent service registry (services.json, UI-managed)
 ├── metrics.py        # dependency-free prometheus metrics
 ├── system_info.py    # host status from /proc
@@ -336,8 +355,8 @@ webui/
 - **Registry** — backend services are seeded from `PORTAL_MODULES` on first run,
   then maintained from the *Services* page; persisted to `SERVICE_REGISTRY_FILE`.
 - **Proxy** — the facade answers the browser on `/api/module/<name>/proxy/<path>`,
-  forwards to the backend, and on a 401 replays the request with an automatic
-  login using the shared `WEBUI_PASSWORD`.
+  forwards to the backend with that service's API token. A backend 401 (wrong
+  token) comes back as a 502 with an explanation, so it never logs you out.
 - **Frontend** — a single-page UI (vanilla JS, no frameworks) that renders each
   module's dashboard from the proxied API, with a Services page for management.
 - **Probes & metrics** — `/healthz`/`/readyz` for orchestration and `/metrics`
