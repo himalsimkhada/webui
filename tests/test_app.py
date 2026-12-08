@@ -13,6 +13,13 @@ import registry  # noqa: E402
 
 PASSWORD = "test-password-123"
 
+NGINX_INFO = {"service": "nginx-webui", "type": "nginx", "version": "2.0.0",
+              "api_version": 1, "api_versions": [1], "capabilities": ["sites"]}
+
+
+def _probe(auth="ok", info=None):
+    return lambda name: {"auth": auth, "info": info}
+
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
@@ -26,7 +33,7 @@ def client(tmp_path, monkeypatch):
     registry.reset()
     backends.sync_modules()
     # Never probe real hosts for the token check.
-    monkeypatch.setattr(backends, "check_auth", lambda name: "ok")
+    monkeypatch.setattr(backends, "inspect", _probe("ok", NGINX_INFO))
     c = a.app.test_client()
     # The frontend sends this on every request (CSRF guard); tests do too.
     c.environ_base["HTTP_X_WEBUI_REQUEST"] = "1"
@@ -227,19 +234,50 @@ def test_services_short_token_rejected(client):
 def test_services_auth_state_reported(client, monkeypatch):
     monkeypatch.setattr(backends, "health",
                         lambda name: {"ok": True, "online": True, "ready": True})
-    monkeypatch.setattr(backends, "check_auth", lambda name: "invalid")
+    monkeypatch.setattr(backends, "inspect", _probe("invalid"))
     _login(client)
     client.post("/api/services", json={"name": "a", "url": "http://x:1"})
     d = client.post("/api/services/a/test", json={}).get_json()["data"]
     assert d["auth"] == "invalid"
+    assert "compat" not in d and "backend" not in d
+
+
+def _online(monkeypatch):
+    monkeypatch.setattr(backends, "health",
+                        lambda name: {"ok": True, "online": True, "ready": True})
+
+
+def test_services_show_backend_version_and_compat(client, monkeypatch):
+    _online(monkeypatch)
+    _login(client)
+    client.post("/api/services", json={"name": "a", "type": "nginx", "url": "http://x:1"})
+    d = client.post("/api/services/a/test", json={}).get_json()["data"]
+    assert d["backend"] == {"service": "nginx-webui", "type": "nginx", "version": "2.0.0", "api_version": 1}
+    assert d["compat"] == "ok"
+
+
+@pytest.mark.parametrize("svc_type,info,compat", [
+    ("bind", NGINX_INFO, "type_mismatch"),
+    ("other", NGINX_INFO, "ok"),            # "other" accepts any backend
+    ("nginx", dict(NGINX_INFO, api_version=2, api_versions=[2]), "unsupported_api"),
+    ("nginx", dict(NGINX_INFO, api_versions=[1, 2]), "ok"),
+    ("nginx", {k: v for k, v in NGINX_INFO.items() if k != "api_versions"}, "ok"),
+    ("nginx", None, "unknown"),
+])
+def test_services_compat(client, monkeypatch, svc_type, info, compat):
+    _online(monkeypatch)
+    monkeypatch.setattr(backends, "inspect", _probe("ok", info))
+    _login(client)
+    client.post("/api/services", json={"name": "a", "type": svc_type, "url": "http://x:1"})
+    assert client.post("/api/services/a/test", json={}).get_json()["data"]["compat"] == compat
 
 
 def test_services_offline_skips_auth_check(client, monkeypatch):
     monkeypatch.setattr(backends, "health",
                         lambda name: {"ok": False, "online": False, "ready": False, "error": "down"})
     def no_auth_check(name):
-        raise AssertionError("check_auth must not run for offline services")
-    monkeypatch.setattr(backends, "check_auth", no_auth_check)
+        raise AssertionError("inspect must not run for offline services")
+    monkeypatch.setattr(backends, "inspect", no_auth_check)
     _login(client)
     client.post("/api/services", json={"name": "a", "url": "http://x:1"})
     svc = client.get("/api/services").get_json()["data"][0]

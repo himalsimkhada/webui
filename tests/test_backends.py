@@ -135,22 +135,38 @@ def test_raw_metrics_bad_token_is_explained(modules, monkeypatch):
         backends.raw_metrics("fake")
 
 
+INFO = {"service": "nginx-webui", "type": "nginx", "version": "2.0.0",
+        "api_version": 1, "api_versions": [1], "capabilities": ["sites"]}
+
+
 @pytest.mark.parametrize("code,state", [
-    (200, "ok"), (401, "invalid"), (403, "invalid"), (503, "unconfigured"), (500, "error"),
-    (404, "error"),
+    (401, "invalid"), (403, "invalid"), (503, "unconfigured"), (500, "error"), (404, "error"),
 ])
-def test_check_auth_states(modules, monkeypatch, code, state):
+def test_inspect_failure_states(modules, monkeypatch, code, state):
     sess = FakeSession([FakeResponse(code, ctype="text/plain")])
     monkeypatch.setattr(backends, "_session", lambda name: sess)
-    assert backends.check_auth("fake") == state
-    assert sess.calls[0][1] == "http://backend:8400/api/auth/check"
+    assert backends.inspect("fake") == {"auth": state, "info": None}
+    assert sess.calls[0][1] == "http://backend:8400/api/v1/info"
     assert sess.calls[0][2] == AUTH
 
 
-def test_check_auth_unreachable(modules, monkeypatch):
+def test_inspect_returns_info(modules, monkeypatch):
+    sess = FakeSession([FakeResponse(200, data={"ok": True, "data": INFO})])
+    monkeypatch.setattr(backends, "_session", lambda name: sess)
+    assert backends.inspect("fake") == {"auth": "ok", "info": INFO}
+
+
+@pytest.mark.parametrize("body", [None, [], {"data": "nope"}, {"ok": True}])
+def test_inspect_tolerates_odd_bodies(modules, monkeypatch, body):
+    sess = FakeSession([FakeResponse(200, data=body)])
+    monkeypatch.setattr(backends, "_session", lambda name: sess)
+    assert backends.inspect("fake") == {"auth": "ok", "info": None}
+
+
+def test_inspect_unreachable(modules, monkeypatch):
     sess = FakeSession([])
     def boom(*a, **k):
         raise backends.requests.RequestException("conn refused")
     monkeypatch.setattr(sess, "get", boom)
     monkeypatch.setattr(backends, "_session", lambda name: sess)
-    assert backends.check_auth("fake") == "error"
+    assert backends.inspect("fake") == {"auth": "error", "info": None}

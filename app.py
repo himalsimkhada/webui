@@ -364,11 +364,29 @@ def api_service_test(name):
     return _ok(_service_status(entry))
 
 
+# Backend API versions this portal can drive.
+SUPPORTED_API_VERSIONS = (1,)
+
+
+def _compat(entry, info):
+    """'ok', 'type_mismatch', 'unsupported_api' or 'unknown' (no usable info)."""
+    if not info:
+        return "unknown"
+    versions = info.get("api_versions") or [info.get("api_version")]
+    if not any(v in SUPPORTED_API_VERSIONS for v in versions):
+        return "unsupported_api"
+    if entry.get("type") in registry.KNOWN_TYPES and info.get("type") != entry["type"]:
+        return "type_mismatch"
+    return "ok"
+
+
 def _service_status(entry):
     """A registry entry for the API (no token) with live health and auth state.
 
     auth is 'ok', 'invalid' (wrong token), 'unconfigured' (the backend has no
-    API_TOKEN) or 'error'; only probed when the backend is online.
+    API_TOKEN) or 'error'; only probed when the backend is online. With a
+    working token the backend's /api/v1/info adds backend (its service, type,
+    version, API version) and compat (see _compat).
     """
     svc = registry.public(entry)
     if not svc["enabled"]:
@@ -380,7 +398,12 @@ def _service_status(entry):
     if h.get("error"):
         svc["error"] = h["error"]
     if svc["online"]:
-        svc["auth"] = backends.check_auth(entry["name"])
+        probe = backends.inspect(entry["name"])
+        svc["auth"] = probe["auth"]
+        if probe["auth"] == "ok":
+            info = probe["info"] or {}
+            svc["backend"] = {k: info.get(k) for k in ("service", "type", "version", "api_version")}
+            svc["compat"] = _compat(entry, probe["info"])
     return svc
 
 

@@ -246,7 +246,12 @@ The facade expects each backend to expose:
 
 - `/healthz`, `/readyz` — liveness/readiness probes (unauthenticated)
 - `/metrics` — Prometheus text metrics, behind the token
-- `/api/*` — JSON API, behind the token
+- `/api/v1/*` — JSON API, behind the token (the portal calls the versioned paths)
+- `/api/v1/info` — `{service, type, version, api_version, api_versions, capabilities}`,
+  behind the token. The Services page shows the backend's version and warns
+  when the token is wrong, the backend's type differs from the registered type
+  (`wrong type`), its API version isn't supported (`incompatible version`), or
+  it doesn't answer `/info` (`unknown backend`, usually a backend that is too old)
 
 Every request except the probes must carry `Authorization: Bearer <API_TOKEN>`;
 the facade adds it from the service's registry entry.

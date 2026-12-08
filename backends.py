@@ -80,27 +80,32 @@ def health(name):
     return out
 
 
-def check_auth(name):
-    """Whether the stored token works: 'ok', 'invalid', 'unconfigured' or 'error'.
+def inspect(name):
+    """Ask a backend who it is, which also tests the stored token.
 
-    'unconfigured' means the backend itself has no usable API_TOKEN (it answers
-    503). 'error' covers anything else, such as a backend too old to have
-    /api/auth/check (it answers 404).
+    Returns {"auth": state, "info": dict or None}. auth is 'ok', 'invalid'
+    (wrong token), 'unconfigured' (the backend has no API_TOKEN: it answers
+    503) or 'error' (anything else, e.g. a backend too old to have
+    /api/v1/info). info is the backend's /api/v1/info data when auth is 'ok'.
     """
     if name not in MODULES:
         raise BackendError(f"Unknown module '{name}'")
     try:
-        r = _session(name).get(MODULES[name] + "/api/auth/check", headers=_auth_headers(name),
+        r = _session(name).get(MODULES[name] + "/api/v1/info", headers=_auth_headers(name),
                                timeout=5.0)
     except requests.RequestException:
-        return "error"
-    if r.status_code == 200:
-        return "ok"
+        return {"auth": "error", "info": None}
     if r.status_code in (401, 403):
-        return "invalid"
+        return {"auth": "invalid", "info": None}
     if r.status_code == 503:
-        return "unconfigured"
-    return "error"
+        return {"auth": "unconfigured", "info": None}
+    if r.status_code != 200:
+        return {"auth": "error", "info": None}
+    try:
+        info = r.json().get("data")
+    except (ValueError, AttributeError):
+        info = None
+    return {"auth": "ok", "info": info if isinstance(info, dict) else None}
 
 
 def raw_metrics(name):

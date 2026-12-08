@@ -138,8 +138,10 @@ function servicesOf(type) {
 function currentModule(type) {
   return SVC[type] || (servicesOf(type)[0] && servicesOf(type)[0].name) || "";
 }
-function NX(sub) { return "/api/module/" + currentModule("nginx") + "/proxy/" + sub; }
-function BD(sub) { return "/api/module/" + currentModule("bind") + "/proxy/" + sub; }
+// Backend API calls, through the portal proxy. Paths are relative to the
+// backend's versioned API: NX("sites") -> <nginx backend>/api/v1/sites.
+function NX(sub) { return "/api/module/" + currentModule("nginx") + "/proxy/api/v1/" + sub; }
+function BD(sub) { return "/api/module/" + currentModule("bind") + "/proxy/api/v1/" + sub; }
 
 function esc(s) {
   return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => (
@@ -353,9 +355,20 @@ const AUTH_LABELS = {
   error: ["token check failed", "Could not check the token (backend error)."],
 };
 
+// Compatibility from the backend's /api/v1/info ("compat" is set when the token works).
+const COMPAT_LABELS = {
+  type_mismatch: ["wrong type", "The backend reports a different type than this service is registered as. Fix the Type under Edit."],
+  unsupported_api: ["incompatible version", "This portal does not support the backend's API version. Update the portal or the backend."],
+  unknown: ["unknown backend", "The backend did not describe itself (/api/v1/info). It may be too old for this portal."],
+};
+
 function authBadge(s) {
-  const label = AUTH_LABELS[s.auth];
+  const label = AUTH_LABELS[s.auth] || COMPAT_LABELS[s.compat];
   return label ? ` <span class="badge red" title="${esc(label[1])}">${esc(label[0])}</span>` : "";
+}
+
+function backendVersion(s) {
+  return s.backend && s.backend.version ? ` <span class="small-text">v${esc(s.backend.version)}</span>` : "";
 }
 
 async function loadServices() {
@@ -369,7 +382,7 @@ async function loadServices() {
       return `
       <tr>
         <td><b>${esc(s.name)}</b></td>
-        <td><span class="badge type-badge">${esc(s.type)}</span></td>
+        <td><span class="badge type-badge">${esc(s.type)}</span>${backendVersion(s)}</td>
         <td class="small-text">${esc(s.url)}</td>
         <td><span class="badge ${cls}" title="${esc(s.error || "")}">${status}</span>${authBadge(s)}</td>
         <td class="btn-row" style="margin:0">
@@ -566,7 +579,7 @@ async function deleteService(name) {
 async function testService(name) {
   try {
     const d = (await api("/api/services/" + encodeURIComponent(name) + "/test", { method: "POST", body: "{}" })).data;
-    const label = AUTH_LABELS[d.auth];
+    const label = AUTH_LABELS[d.auth] || COMPAT_LABELS[d.compat];
     toast(name + " : " + (d.online ? "online" : "offline") + (d.error ? " — " + d.error : "") +
           (label ? " — " + label[0] : ""), d.online && !label);
     loadServices();
@@ -581,7 +594,7 @@ async function loadNginx() {
 }
 
 async function ngxStatus() {
-  const r = await api(NX("api/status"));
+  const r = await api(NX("status"));
   const s = r.data || {};
   const src = s.status_source === "agent" ? "host agent" : s.status_source === "http" ? "http probe" : "local /proc";
   $("nstat-grid").innerHTML = [
@@ -596,7 +609,7 @@ async function ngxStatus() {
 
 async function loadNginxFiles() {
   try {
-    const r = await api(NX("api/config/files"));
+    const r = await api(NX("config/files"));
     const files = r.data || [];
     const sel = $("nconf-files");
     sel.innerHTML = files.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("");
@@ -618,7 +631,7 @@ async function loadNginxFile(readOnly) {
   const name = $("nconf-files").value;
   if (!name) return;
   try {
-    const r = await api(NX("api/config/file/" + encodeURIComponent(name)));
+    const r = await api(NX("config/file/" + encodeURIComponent(name)));
     EDIT = { kind: "file", name };
     const ro = (readOnly === true) || (isNginxConf(name) && !NCONF_UNLOCKED.has(name));
     const envHint = name === ".env"
@@ -654,11 +667,11 @@ async function saveNginxFile() {
   }
   try {
     if (EDIT.kind === "site") {
-      await api(NX("api/site/" + encodeURIComponent(EDIT.name)), {
+      await api(NX("site/" + encodeURIComponent(EDIT.name)), {
         method: "PUT", body: JSON.stringify({ content }),
       });
     } else {
-      await api(NX("api/config/file/" + encodeURIComponent(EDIT.name)), {
+      await api(NX("config/file/" + encodeURIComponent(EDIT.name)), {
         method: "PUT", body: JSON.stringify({ content }),
       });
     }
@@ -676,7 +689,7 @@ async function saveAndCheck() {
   const out = $("nginx-action-output");
   out.textContent = "...";
   try {
-    const r = await api(NX("api/check"), { method: "POST", body: "{}" });
+    const r = await api(NX("check"), { method: "POST", body: "{}" });
     const d = r.data || {};
     out.textContent = d.output || d.error || "OK";
     toast(d.valid ? "Config OK" : "Config invalid", d.valid !== false);
@@ -685,7 +698,7 @@ async function saveAndCheck() {
 }
 
 async function ngxSites() {
-  const r = await api(NX("api/sites"));
+  const r = await api(NX("sites"));
   const sites = r.data || [];
   $("sites-body").innerHTML = sites.length
     ? sites.map((s) => `
@@ -704,7 +717,7 @@ async function ngxSites() {
 
 async function ngxToggleSite(name) {
   try {
-    await api(NX("api/site/" + encodeURIComponent(name) + "/toggle"), { method: "POST", body: "{}" });
+    await api(NX("site/" + encodeURIComponent(name) + "/toggle"), { method: "POST", body: "{}" });
     toast("Site toggled");
     ngxSites();
   } catch (e) { toast(e.message, false); }
@@ -830,7 +843,7 @@ function proxyTlsFields(p, v) {
 
 async function loadSslCerts() {
   try {
-    const r = await api(NX("api/ssl"));
+    const r = await api(NX("ssl"));
     SSL_CERTS = r.data || [];
   } catch (e) { SSL_CERTS = []; }
   renderSslCerts();
@@ -935,10 +948,10 @@ async function saveSsl(editName) {
   }
   try {
     if (editName) {
-      await api(NX("api/ssl/" + encodeURIComponent(editName)), { method: "PUT", body: JSON.stringify(body) });
+      await api(NX("ssl/" + encodeURIComponent(editName)), { method: "PUT", body: JSON.stringify(body) });
       toast("Certificate updated");
     } else {
-      await api(NX("api/ssl"), { method: "POST", body: JSON.stringify(body) });
+      await api(NX("ssl"), { method: "POST", body: JSON.stringify(body) });
       toast("Certificate added");
     }
     closeModal();
@@ -949,7 +962,7 @@ async function saveSsl(editName) {
 async function deleteSslCert(name) {
   if (!confirm(`Delete saved certificate '${name}'?`)) return;
   try {
-    await api(NX("api/ssl/" + encodeURIComponent(name)), { method: "DELETE", body: "{}" });
+    await api(NX("ssl/" + encodeURIComponent(name)), { method: "DELETE", body: "{}" });
     toast("Certificate deleted");
     await loadSslCerts();
   } catch (e) { toast(e.message, false); }
@@ -990,7 +1003,7 @@ function openNewSite() {
 
 async function openEditSite(name) {
   try {
-    const r = await api(NX("api/site/" + encodeURIComponent(name)));
+    const r = await api(NX("site/" + encodeURIComponent(name)));
     const d = r.data || {};
     const f = d.fields || {};
     const canForm = !!(f.server_name && f.proxy_pass);
@@ -1079,7 +1092,7 @@ async function saveEditedSite() {
   if (!upstream) { fail("Upstream URL is required."); return; }
   if (badPort(httpPort) || badPort(httpsPort)) { fail("HTTP and HTTPS ports must be between 1 and 65535."); return; }
   try {
-    const res = await api(NX("api/site/" + encodeURIComponent(EDIT.name)), {
+    const res = await api(NX("site/" + encodeURIComponent(EDIT.name)), {
       method: "PUT",
       body: JSON.stringify({
         domain, upstream, port, http_port: httpPort, websocket: $("esite-ws").checked, new_name: name,
@@ -1100,7 +1113,7 @@ async function saveEditedSite() {
 
 async function saveSiteConfig() {
   try {
-    const res = await api(NX("api/site/" + encodeURIComponent(EDIT.name)), {
+    const res = await api(NX("site/" + encodeURIComponent(EDIT.name)), {
       method: "PUT", body: JSON.stringify({ content: $("esite-content").value, new_name: EDIT.name }),
     });
     const newName = (res.data && res.data.name) || EDIT.name;
@@ -1113,7 +1126,7 @@ async function saveSiteConfig() {
 async function deleteNginxSite(name) {
   if (!confirm(`Delete site '${name}'?`)) return;
   try {
-    await api(NX("api/site/" + encodeURIComponent(name)), { method: "DELETE", body: "{}" });
+    await api(NX("site/" + encodeURIComponent(name)), { method: "DELETE", body: "{}" });
     toast("Site deleted");
     ngxSites();
   } catch (e) { toast(e.message, false); }
@@ -1140,7 +1153,7 @@ async function nginxCreateSite() {
   if (badPort(httpPort) || badPort(httpsPort)) { fail("HTTP and HTTPS ports must be between 1 and 65535."); return; }
   if (!/^https?:\/\//.test(up)) { fail("Upstream must start with http:// or https://"); return; }
   try {
-    await api(NX("api/site"), {
+    await api(NX("site"), {
       method: "POST",
       body: JSON.stringify({
         name, domain, upstream: up, port, http_port: httpPort, websocket: $("nsite-ws").checked,
@@ -1162,7 +1175,7 @@ async function nginxAction(action) {
   const out = $("nginx-action-output");
   out.textContent = "..." ;
   try {
-    const r = await api(NX("api/control/" + action), { method: "POST", body: "{}" });
+    const r = await api(NX("control/" + action), { method: "POST", body: "{}" });
     const d = r.data || {};
     if (action === "check") out.textContent = d.output || d.error || "OK";
     else out.textContent = d.output || r.message || "OK";
@@ -1178,7 +1191,7 @@ async function loadNginxLogs() {
   const lines = $("nlog-lines").value;
   const q = $("nlog-filter").value.trim();
   try {
-    const r = await api(NX("api/logs?lines=" + lines + "&query=" + encodeURIComponent(q)));
+    const r = await api(NX("logs?lines=" + lines + "&query=" + encodeURIComponent(q)));
     $("nlog-output").textContent = r.data || "No logs.";
   } catch (e) {
     $("nlog-output").textContent = e.message;
@@ -1198,7 +1211,7 @@ async function downloadFromProxy(url, filename) {
 
 async function nginxBackup() {
   try {
-    await downloadFromProxy(NX("api/backup"), "nginx-backup.tar.gz");
+    await downloadFromProxy(NX("backup"), "nginx-backup.tar.gz");
     toast("Backup downloaded");
   } catch (e) { toast(e.message, false); }
 }
@@ -1272,7 +1285,7 @@ async function loadBind() {
 async function bindStatus() {
   let st = {};
   try {
-    const r = await api(BD("api/status/structured"));
+    const r = await api(BD("status/structured"));
     st = r.data || {};
   } catch (e) { /* keep empty */ }
   $("bstat-grid").innerHTML = [
@@ -1290,7 +1303,7 @@ async function bindAction(action) {
   const out = $("bind-action-output");
   out.textContent = "...";
   try {
-    const r = await api(BD("api/control/" + action), { method: "POST", body: "{}" });
+    const r = await api(BD("control/" + action), { method: "POST", body: "{}" });
     out.textContent = r.data || r.message || "OK";
     bindStatus();
   } catch (e) { out.textContent = e.message; toast(e.message, false); }
@@ -1298,7 +1311,7 @@ async function bindAction(action) {
 
 async function bindCheckConfig() {
   try {
-    const r = await api(BD("api/config/check"));
+    const r = await api(BD("config/check"));
     const d = r.data || {};
     $("bind-action-output").textContent = (d.valid ? "OK" : "INVALID") + "\n" + (d.error || "");
     toast(d.valid ? "Config OK" : "Config invalid", d.valid);
@@ -1307,7 +1320,7 @@ async function bindCheckConfig() {
 
 async function bindBackup() {
   try {
-    await downloadFromProxy(BD("api/backup"), "bind9-backup.tar.gz");
+    await downloadFromProxy(BD("backup"), "bind9-backup.tar.gz");
     toast("Backup downloaded");
   } catch (e) { toast(e.message, false); }
 }
@@ -1339,7 +1352,7 @@ function setBindZoneFilter(v) {
 
 async function loadBindZones() {
   try {
-    const r = await api(BD("api/zones"));
+    const r = await api(BD("zones"));
     const all = r.data || [];
     const q = ($("bzone-search").value || "").trim().toLowerCase();
     const f = bindZoneFilter;
@@ -1433,7 +1446,7 @@ function updateBindWizardPreview() {
   }
   clearTimeout(_bindWzPreviewTimer);
   _bindWzPreviewTimer = setTimeout(() => {
-    api(BD("api/zone/preview"), {
+    api(BD("zone/preview"), {
       method: "POST",
       body: JSON.stringify({
         name,
@@ -1465,7 +1478,7 @@ async function createBindZone() {
     if (!payload.body.trim()) return showBindWzError("Paste a zone file first, or use the Simple tab");
   }
   try {
-    await api(BD("api/zone"), { method: "POST", body: JSON.stringify(payload) });
+    await api(BD("zone"), { method: "POST", body: JSON.stringify(payload) });
     toast("Zone created");
     hideBindAddZone();
     $("bzone-search").value = "";
@@ -1483,7 +1496,7 @@ async function viewBindZone(name) {
   bindZonesDetail("records");
   document.querySelectorAll(".zone-item").forEach((el) => el.classList.toggle("active", el.dataset.zone === name));
   try {
-    const r = await api(BD("api/zone/" + encodeURIComponent(name)));
+    const r = await api(BD("zone/" + encodeURIComponent(name)));
     BZ.doc = r.data;
     $("bzone-detail").classList.remove("hidden");
     $("bzone-detail-name").textContent = name;
@@ -1540,7 +1553,7 @@ function renderBindZoneSource(source) {
 async function moveBindZoneSource(target) {
   if (!BZ.zone) return;
   try {
-    const r = await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/source"), {
+    const r = await api(BD("zone/" + encodeURIComponent(BZ.zone) + "/source"), {
       method: "POST", body: JSON.stringify({ target }),
     });
     toast(r.message || "Moved");
@@ -1559,7 +1572,7 @@ async function addBindRecord() {
   if (!data.value) return toast("Value required", false);
   showOutput("brec-status", "");
   try {
-    await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/record"), {
+    await api(BD("zone/" + encodeURIComponent(BZ.zone) + "/record"), {
       method: "POST", body: JSON.stringify(data),
     });
     toast("Record added");
@@ -1581,7 +1594,7 @@ async function deleteBindRecord(idx) {
   try {
     // Send what we expect at this position, so the backend refuses the delete
     // if the zone changed since it was loaded (instead of deleting another record).
-    await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/record/" + idx), {
+    await api(BD("zone/" + encodeURIComponent(BZ.zone) + "/record/" + idx), {
       method: "DELETE",
       body: JSON.stringify({ expect: { name: rec.name, type: rec.type, value: rec.value } }),
     });
@@ -1597,7 +1610,7 @@ async function deleteBindZone() {
   if (!BZ.zone) return;
   if (!confirm("Delete zone " + BZ.zone + "?")) return;
   try {
-    await api(BD("api/zone/" + encodeURIComponent(BZ.zone)), { method: "DELETE", body: "{}" });
+    await api(BD("zone/" + encodeURIComponent(BZ.zone)), { method: "DELETE", body: "{}" });
     toast("Zone deleted");
     BZ.zone = null;
     BZ.doc = null;
@@ -1619,7 +1632,7 @@ function toggleBindRaw() {
 async function saveBindRawZone() {
   if (!BZ.zone) return;
   try {
-    await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/file"), {
+    await api(BD("zone/" + encodeURIComponent(BZ.zone) + "/file"), {
       method: "PUT", body: JSON.stringify({ content: $("bzone-raw-editor").value }),
     });
     // Reload so the editor shows what was saved (the backend may have bumped the SOA serial).
@@ -1635,7 +1648,7 @@ async function saveBindRawZone() {
 async function revertBindRawZone() {
   if (!BZ.zone) return;
   try {
-    const r = await api(BD("api/zone/" + encodeURIComponent(BZ.zone)));
+    const r = await api(BD("zone/" + encodeURIComponent(BZ.zone)));
     BZ.doc = r.data;
     $("bzone-raw-editor").value = r.data.raw;
     showOutput("bzone-raw-status", "Reverted to saved version.", true);
@@ -1646,7 +1659,7 @@ async function checkBindZone() {
   if (!BZ.zone) return;
   const el = $("bzone-check-output");
   try {
-    const r = await api(BD("api/zone/" + encodeURIComponent(BZ.zone) + "/check"));
+    const r = await api(BD("zone/" + encodeURIComponent(BZ.zone) + "/check"));
     const d = r.data || {};
     el.textContent = d.output || (d.valid ? "Zone is valid" : "Error: " + (d.error || ""));
     el.style.color = d.valid ? "var(--green)" : "var(--red)";
@@ -1670,7 +1683,7 @@ async function runBindMapper() {
   out.classList.remove("hidden");
   out.textContent = "Mapping...";
   try {
-    const r = await api(BD("api/map-hosts"), { method: "POST", body: JSON.stringify({ text }) });
+    const r = await api(BD("map-hosts"), { method: "POST", body: JSON.stringify({ text }) });
     const s = r.data.summary;
     const lines = [];
     lines.push(`=== Summary: ${s.created} added, ${s.duplicates_skipped} duplicates skipped, ${s.missing_zones} missing zone(s), ${s.bad_lines} bad line(s) ===`);
@@ -1696,7 +1709,7 @@ async function runBindDig() {
   const el = $("bdig-output");
   el.textContent = "Querying...";
   try {
-    const r = await api(BD("api/dig"), { method: "POST", body: JSON.stringify({ q, type, server }) });
+    const r = await api(BD("dig"), { method: "POST", body: JSON.stringify({ q, type, server }) });
     const d = r.data;
     const at = d.server ? " @" + d.server : "";
     el.textContent = `> dig${at} ${d.query} ${d.type}\n\n` + d.output;
@@ -1710,7 +1723,7 @@ async function initBindConfig(force) {
   if (force) { $("bconfig-tabs").innerHTML = ""; bindConfigFiles = []; }
   if (bindConfigFiles.length) return;
   try {
-    const r = await api(BD("api/config/files"));
+    const r = await api(BD("config/files"));
     bindConfigFiles = r.data || [];
     const tabs = $("bconfig-tabs");
     tabs.innerHTML = "";
@@ -1742,7 +1755,7 @@ async function loadBindConfig() {
   if (!BZ.configFile) return;
   $("bconfig-output").textContent = "";
   try {
-    const r = await api(BD("api/config/file/" + encodeURIComponent(BZ.configFile)));
+    const r = await api(BD("config/file/" + encodeURIComponent(BZ.configFile)));
     $("bconfig-editor").value = r.data && typeof r.data === "string" ? r.data
       : (r.data && r.data.content != null ? r.data.content : (r.data || ""));
   } catch (e) {
@@ -1753,7 +1766,7 @@ async function loadBindConfig() {
 async function saveBindConfig() {
   if (!BZ.configFile) return;
   try {
-    const r = await api(BD("api/config/file/" + encodeURIComponent(BZ.configFile)), {
+    const r = await api(BD("config/file/" + encodeURIComponent(BZ.configFile)), {
       method: "PUT", body: JSON.stringify({ content: $("bconfig-editor").value }),
     });
     toast(r.message || "Saved");
@@ -1766,7 +1779,7 @@ async function saveBindConfig() {
 
 async function checkBindConfig() {
   try {
-    const r = await api(BD("api/config/check"));
+    const r = await api(BD("config/check"));
     const d = r.data || {};
     const output = $("bconfig-output");
     output.textContent = d.valid ? "Config is valid" : "Error: " + (d.error || "");
@@ -1781,7 +1794,7 @@ async function loadBindLogs() {
   const el = $("blog-output");
   el.textContent = "Loading...";
   try {
-    const r = await api(BD("api/logs?lines=" + lines + "&query=" + encodeURIComponent(query)));
+    const r = await api(BD("logs?lines=" + lines + "&query=" + encodeURIComponent(query)));
     const text = r.data || "No logs.";
     el.innerHTML = "";
     String(text).split("\n").forEach((line) => {
@@ -1799,8 +1812,8 @@ async function loadBindLogs() {
 }
 
 // ── wire up file inputs ──────────────────────────────────────────────────
-$("nrestore-file").addEventListener("change", () => restoreFrom($("nrestore-file"), NX("api/restore"), "nbackup-status", true));
-$("brestore-file").addEventListener("change", () => restoreFrom($("brestore-file"), BD("api/restore"), "bbackup-status", false));
+$("nrestore-file").addEventListener("change", () => restoreFrom($("nrestore-file"), NX("restore"), "nbackup-status", true));
+$("brestore-file").addEventListener("change", () => restoreFrom($("brestore-file"), BD("restore"), "bbackup-status", false));
 $("login-remember").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
 $("login-password").addEventListener("keydown", (e) => { if (e.key === "Enter") login(); });
 
