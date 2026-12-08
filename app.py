@@ -2,7 +2,6 @@ import hmac
 import ipaddress
 import logging
 import os
-import re
 import secrets
 import time
 from collections import defaultdict
@@ -16,6 +15,7 @@ import system_info
 
 app = Flask(__name__)
 log = logging.getLogger("webui")
+VERSION = "2.0.0"  # the release workflow checks the git tag against this
 
 
 def _env_flag(name):

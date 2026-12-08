@@ -8,7 +8,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import app as a  # noqa: E402
 import backends  # noqa: E402
-import metrics  # noqa: E402
 import registry  # noqa: E402
 
 PASSWORD = "test-password-123"

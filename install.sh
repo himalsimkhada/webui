@@ -27,9 +27,9 @@ else
 fi
 
 info()  { printf '%s\n' "${C_BOLD}==>${C_RESET} $*"; }
-ok()    { printf '%s%s%s\n' "${C_GREEN}    $*${C_RESET}"; }
-warn()  { printf '%s%s%s\n' "${C_YELLOW}!!  $*${C_RESET}"; }
-die()   { printf '%s%s%s\n' "${C_RED}FATAL:$*${C_RESET}" >&2; exit 1; }
+ok()    { printf '%s\n' "${C_GREEN}    $*${C_RESET}"; }
+warn()  { printf '%s\n' "${C_YELLOW}!!  $*${C_RESET}"; }
+die()   { printf '%s\n' "${C_RED}FATAL:$*${C_RESET}" >&2; exit 1; }
 
 has_cmd() { command -v "$1" >/dev/null 2>&1; }
 
@@ -54,6 +54,7 @@ read_input() {
     return 0
   fi
   if have_tty; then
+    # shellcheck disable=SC2229  # reads into the variable named by $var
     read -r -p "$prompt" "$var" < /dev/tty
   else
     die "No terminal available and \$$var was not set (${prompt%:}). Re-run from a terminal or set the env var."
@@ -63,6 +64,7 @@ read_input() {
 read_input_silent() {
   local var="$1" prompt="${2:-}"
   if have_tty; then
+    # shellcheck disable=SC2229  # reads into the variable named by $var
     read -r -s -p "$prompt" "$var" < /dev/tty
   else
     die "No terminal available for password input. Set WEBUI_PASSWORD=... and re-run."
@@ -318,6 +320,7 @@ show_menu() {
   echo "  1) Docker   - admin facade in a container (recommended)"
   echo "  2) Manual   - admin facade installed directly on this machine"
   echo ""
+  choice=""
   while :; do
     read_input choice "Enter your choice [1-2]: "
     case "$choice" in

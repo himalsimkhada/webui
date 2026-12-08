@@ -2,7 +2,9 @@
 # Copy this file to `.env` and edit the values, then run: docker compose up -d
 services:
   webui:
-    image: ghcr.io/himalsimkhada/webui:latest
+    # Image tag :2 follows 2.x releases (fixes, never a breaking 3.0). Pin a
+    # release with e.g. WEBUI_IMAGE=ghcr.io/himalsimkhada/webui:2.0.0 in .env.
+    image: ${WEBUI_IMAGE:-ghcr.io/himalsimkhada/webui:2}
     # build: .   # optional: build the image from this repo instead of pulling
     container_name: webui-admin
     ports:

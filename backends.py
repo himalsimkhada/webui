@@ -116,7 +116,7 @@ def raw_metrics(name):
         r = _session(name).get(MODULES[name] + "/metrics", headers=_auth_headers(name),
                                timeout=BACKEND_TIMEOUT)
     except requests.RequestException as e:
-        raise BackendError(f"{name} unreachable: {e}")
+        raise BackendError(f"{name} unreachable: {e}") from e
     if r.status_code in (401, 403):
         raise BackendError(f"{name} rejected the API token; update it on the Services page")
     if r.status_code != 200:
@@ -135,7 +135,7 @@ def call(name, method, path, params=None, json_body=None, form=None, files=None)
             headers=_auth_headers(name), timeout=BACKEND_TIMEOUT,
         )
     except requests.RequestException as e:
-        raise BackendError(f"{name} unreachable: {e}")
+        raise BackendError(f"{name} unreachable: {e}") from e
 
 
 _SAFE_NAME = re.compile(r"^[\w-]+$")

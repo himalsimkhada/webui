@@ -61,7 +61,9 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/webui/main/install.sh
 > backend's `install.sh` (it prints the token), and paste each token into the
 > service under *Services → Edit*. Until you do, those services show
 > `token rejected` or `backend has no token`. `WEBUI_PASSWORD` remains the
-> password for logging in to the portal itself.
+> password for logging in to the portal itself. The backend images moved to
+> `ghcr.io/himalsimkhada/nginx-webui` and `ghcr.io/himalsimkhada/bind9-webui`;
+> all compose files now use the `:2` tag.
 
 ---
 
@@ -168,7 +170,7 @@ Supported distros: Debian/Ubuntu (apt), RHEL/Fedora (dnf), Arch (pacman).
 
 ### Option 1 — Docker
 
-The compose file pulls the published image (`ghcr.io/himalsimkhada/webui:latest`)
+The compose file pulls the published image (`ghcr.io/himalsimkhada/webui:2`, which follows 2.x releases)
 and publishes the portal on **8080**. It reaches backends on the Docker host via
 `host.docker.internal` (added automatically with `extra_hosts`):
 
@@ -320,16 +322,36 @@ The bundled backends match this out of the box:
 
 ```bash
 python3 -m venv venv && source venv/bin/activate
-pip install -r requirements.txt -r requirements-dev.txt
+pip install -r requirements-dev.txt   # app dependencies + pytest + ruff
 
 pytest                      # full suite (registry, proxy, auth, probes)
-node --check static/app.js  # frontend syntax check
+ruff check .                # lint (CI fails on findings)
+shellcheck -S warning install.sh tests/integration/*.sh
+node --check static/app.js  # frontend syntax check (optional)
+tests/integration/run.sh  # build the image, run it, drive it like a browser (needs Docker)
 ```
 
 The suite covers the service registry, per-backend tokens, auth + lockout,
-system info, and the metrics/health probes. CI runs on GitHub Actions for every
-push and PR.
+system info, and the metrics/health probes.
 
+**CI** (GitHub Actions, every push and PR) runs ruff and shellcheck, the test
+suite on Python 3.10, 3.12 and 3.13, and the integration test.
+
+**Dependencies** are pinned in `requirements.txt`, generated from
+`requirements.in` (`uv pip compile --python-version 3.10 requirements.in -o requirements.txt`).
+Dependabot opens weekly update PRs for Python packages, GitHub Actions and the
+Docker base image.
+
+### Releasing
+
+1. Set `VERSION` in `app.py` (e.g. `2.1.0`) and commit.
+2. Tag and push: `git tag -a v2.1.0 -m v2.1.0 && git push origin v2.1.0`.
+
+The *Release* workflow checks that the tag matches `VERSION`, runs CI, builds
+the image for `linux/amd64` and `linux/arm64`, pushes it to
+`ghcr.io/himalsimkhada/webui` as `2.1.0`, `2.1`, `2` and `latest`, and
+creates the GitHub release with generated notes. A tag like `v2.1.0-rc.1`
+publishes only that tag and marks the release as a pre-release.
 ---
 
 ## Project structure

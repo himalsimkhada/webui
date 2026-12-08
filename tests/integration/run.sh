@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+#
+# Integration test: build the portal image, run it, and drive it the way the
+# browser does (login, CSRF header, services, proxy). When the published
+# nginx-webui image can be pulled, it also runs that backend next to the
+# portal and checks the whole chain: token, /api/v1/info, proxied calls.
+# Needs Docker, curl, openssl and python3. CI runs it; it also runs locally:
+#
+#   tests/integration/run.sh
+#   IMAGE=my/tag SKIP_BUILD=1 NGINX_IMAGE=other/tag tests/integration/run.sh
+
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+IMAGE="${IMAGE:-webui:ci}"
+NGINX_IMAGE="${NGINX_IMAGE:-ghcr.io/himalsimkhada/nginx-webui:2}"
+NET="webui-ci"
+PORTAL="webui-ci"
+BACKEND="nginx-webui-ci"
+PORT="${PORT:-18080}"
+BASE="http://127.0.0.1:$PORT"
+PASSWORD="ci-$(openssl rand -hex 8)"
+TOKEN="$(openssl rand -hex 32)"
+JAR="$(mktemp)"
+
+pass() { printf '  ok   %s\n' "$*"; }
+skip() { printf '  skip %s\n' "$*"; }
+fail() { printf '  FAIL %s\n' "$*" >&2; exit 1; }
+
+cleanup() {
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "--- portal logs" >&2
+    docker logs "$PORTAL" >&2 2>&1 || true
+    docker logs "$BACKEND" >&2 2>&1 || true
+  fi
+  docker rm -f "$PORTAL" "$BACKEND" >/dev/null 2>&1 || true
+  docker network rm "$NET" >/dev/null 2>&1 || true
+  rm -f "$JAR"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+# call METHOD PATH [JSON] -> sets CODE and BODY; sends the session cookie
+# and the CSRF header like the bundled frontend
+call() {
+  local method="$1" url="$2" body="${3:-}" out
+  local args=(-s -o "" -w '%{http_code}' -b "$JAR" -c "$JAR" -X "$method" -H 'X-Webui-Request: 1')
+  out="$(mktemp)"
+  args[2]="$out"
+  if [ -n "$body" ]; then
+    args+=(-H 'Content-Type: application/json' --data "$body")
+  fi
+  CODE="$(curl "${args[@]}" "$BASE$url")"
+  BODY="$(cat "$out")"
+  rm -f "$out"
+}
+
+# field EXPR: evaluate a Python expression on the JSON body as `d`
+field() { python3 -c "import json,sys; d=json.loads(sys.argv[1]); print($1)" "$BODY"; }
+
+expect_code() { [ "$CODE" = "$1" ] || fail "$2: expected HTTP $1, got $CODE: $BODY"; pass "$2"; }
+
+if [ -z "${SKIP_BUILD:-}" ]; then
+  echo "==> Building $IMAGE"
+  docker build -q -t "$IMAGE" . >/dev/null
+fi
+
+docker rm -f "$PORTAL" "$BACKEND" >/dev/null 2>&1 || true
+docker network rm "$NET" >/dev/null 2>&1 || true
+docker network create "$NET" >/dev/null
+
+WITH_BACKEND=""
+if docker pull -q "$NGINX_IMAGE" >/dev/null 2>&1; then
+  echo "==> Starting backend $NGINX_IMAGE"
+  docker run -d --name "$BACKEND" --network "$NET" -e API_TOKEN="$TOKEN" "$NGINX_IMAGE" >/dev/null
+  WITH_BACKEND=1
+else
+  skip "backend checks: cannot pull $NGINX_IMAGE (not published yet?)"
+fi
+
+echo "==> Starting $IMAGE"
+docker run -d --name "$PORTAL" --network "$NET" -p "127.0.0.1:$PORT:8080" \
+  -e WEBUI_PASSWORD="$PASSWORD" -e SECRET_KEY="$(openssl rand -hex 32)" \
+  -e PORTAL_MODULES="nginx=http://$BACKEND:8400" -e PORTAL_TOKEN_NGINX="$TOKEN" \
+  "$IMAGE" >/dev/null
+for _ in $(seq 1 30); do
+  curl -fs "$BASE/healthz" >/dev/null 2>&1 && break
+  sleep 1
+done
+curl -fs "$BASE/healthz" >/dev/null || fail "portal did not come up"
+pass "healthz answers"
+
+echo "==> Login and CSRF"
+CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/services")"
+expect_code 401 "API needs a login"
+call POST /api/login '{"password": "wrong"}'
+expect_code 401 "wrong password is refused"
+call POST /api/login "{\"password\": \"$PASSWORD\"}"
+expect_code 200 "login"
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -X POST -H 'Content-Type: application/json' \
+  --data '{"name": "x", "url": "http://x:1"}' "$BASE/api/services")"
+expect_code 403 "a write without the CSRF header is refused"
+CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")"
+expect_code 200 "the frontend page loads"
+
+echo "==> Service registry"
+call GET /api/services
+expect_code 200 "list services"
+[ "$(field 'd["data"][0]["name"]')" = "nginx" ] || fail "seeded service missing: $BODY"
+[ "$(field '"token" in d["data"][0]')" = "False" ] || fail "token leaked in the API: $BODY"
+[ "$(field 'd["data"][0]["has_token"]')" = "True" ] || fail "seeded token missing: $BODY"
+pass "seeded from PORTAL_MODULES with its token, token not returned"
+# The seeded registry is written on its first change.
+call PUT /api/services/nginx '{"enabled": true}'
+expect_code 200 "update a service"
+mode="$(docker exec "$PORTAL" stat -c '%a' /data/services.json)"
+[ "$mode" = "600" ] || fail "services.json mode is $mode, not 600"
+pass "services.json is owner-only"
+
+if [ -n "$WITH_BACKEND" ]; then
+  echo "==> Portal -> nginx-webui"
+  ok=""
+  for _ in $(seq 1 30); do
+    call GET /api/services
+    if [ "$(field 'd["data"][0].get("auth")')" = "ok" ]; then ok=1; break; fi
+    sleep 1
+  done
+  [ -n "$ok" ] || fail "backend never reported auth ok: $BODY"
+  [ "$(field 'd["data"][0]["compat"]')" = "ok" ] || fail "backend not compatible: $BODY"
+  pass "token accepted, backend $(field 'd["data"][0]["backend"]["version"]') compatible"
+  call GET /api/module/nginx/proxy/api/v1/sites
+  expect_code 200 "proxied call to the backend"
+  call PUT /api/services/nginx "{\"token\": \"$(openssl rand -hex 32)\"}"
+  call GET /api/module/nginx/proxy/api/v1/sites
+  expect_code 502 "a wrong token is a 502, not a logout"
+  call GET /api/session
+  [ "$(field 'd["data"]["auth"]')" = "True" ] || fail "portal session lost: $BODY"
+  pass "portal session survives a backend 401"
+fi
+
+echo "All webui integration checks passed."
