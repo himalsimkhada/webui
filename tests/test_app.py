@@ -387,3 +387,52 @@ def test_backend_timeout_default_is_generous(monkeypatch):
     monkeypatch.delenv("BACKEND_TIMEOUT", raising=False)
     mod = importlib.reload(backends)
     assert mod.BACKEND_TIMEOUT == 30
+
+
+# ── Production server (waitress) ──────────────────────────────────────────
+
+def test_server_options_defaults(monkeypatch):
+    for var in ("LISTEN_HOST", "THREADS", "WEBUI_PORT"):
+        monkeypatch.delenv(var, raising=False)
+    opts = a._server_options()
+    assert opts["host"] == "0.0.0.0"
+    assert opts["port"] == 8080
+    assert opts["threads"] == 8
+    assert opts["ident"] == ""
+    # Flask enforces the exact limit; waitress only stops far bigger bodies.
+    assert opts["max_request_body_size"] > a.app.config["MAX_CONTENT_LENGTH"]
+
+
+def test_server_options_from_env(monkeypatch):
+    monkeypatch.setenv("LISTEN_HOST", "127.0.0.1")
+    monkeypatch.setenv("THREADS", "3")
+    monkeypatch.setenv("WEBUI_PORT", "9999")
+    opts = a._server_options()
+    assert (opts["host"], opts["port"], opts["threads"]) == ("127.0.0.1", 9999, 3)
+
+
+def test_server_options_ignore_bad_numbers(monkeypatch):
+    monkeypatch.setenv("THREADS", "lots")
+    monkeypatch.setenv("WEBUI_PORT", "")
+    opts = a._server_options()
+    assert opts["threads"] == 8 and opts["port"] == 8080
+    monkeypatch.setenv("THREADS", "0")
+    assert a._server_options()["threads"] == 1
+
+
+def test_main_runs_waitress(monkeypatch):
+    import waitress
+    seen = {}
+    monkeypatch.setattr(waitress, "serve", lambda app, **kw: seen.update(app=app, **kw))
+    a.main()
+    assert seen["app"] is a.app
+    assert seen["threads"] >= 1
+
+
+def test_too_large_upload_is_json_413(client, monkeypatch):
+    _login(client)
+    monkeypatch.setitem(a.app.config, "MAX_CONTENT_LENGTH", 1024)
+    r = client.post("/api/services", json={"name": "x" * 4096, "url": "http://a:1"})
+    assert r.status_code == 413
+    assert r.get_json()["ok"] is False
+    assert "too large" in r.get_json()["error"]

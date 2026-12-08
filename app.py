@@ -40,6 +40,14 @@ app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=30)
 # Lax keeps the cookie off cross-site POSTs (CSRF); HttpOnly keeps it from scripts.
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
+# Largest request accepted (backup restores are proxied through the portal).
+app.config["MAX_CONTENT_LENGTH"] = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
+
+
+@app.errorhandler(413)
+def _too_large(_e):
+    mb = app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
+    return jsonify({"ok": False, "error": f"Upload too large (limit {mb} MB, set MAX_UPLOAD_MB)"}), 413
 
 if not WEBUI_PASSWORD:
     if ALLOW_NO_AUTH:
@@ -433,5 +441,40 @@ def api_module_proxy(name, subpath):
     return Response(resp.content, status=resp.status_code, content_type=ctype or "text/plain")
 
 
+# ── Production server ───────────────────────────────────────────────────────
+# waitress: one process, several threads. One process on purpose: login
+# lockouts, the caches and the write lock live in memory, and separate worker
+# processes would each keep their own copy.
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        log.warning("Ignoring invalid %s=%r; using %s", name, os.environ.get(name), default)
+        return default
+
+
+def _server_options():
+    """waitress settings, from the environment."""
+    return {
+        "host": os.environ.get("LISTEN_HOST", "0.0.0.0"),
+        "port": _env_int("WEBUI_PORT", 8080),
+        "threads": max(1, _env_int("THREADS", 8)),
+        # Refuse oversized bodies before buffering them all. The slack leaves
+        # the exact limit to Flask, which answers with a JSON error.
+        "max_request_body_size": app.config["MAX_CONTENT_LENGTH"] + 1024 * 1024,
+        "ident": "",  # no "Server:" header
+    }
+
+
+def main():
+    from waitress import serve
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    opts = _server_options()
+    log.info("webui portal listening on %s:%s (%s threads)", opts["host"], opts["port"], opts["threads"])
+    serve(app, **opts)
+
+
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("WEBUI_PORT", "8080")), debug=False)
+    main()

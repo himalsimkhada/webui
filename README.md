@@ -16,7 +16,7 @@
 
 ### One admin console for your self-hosted services
 
-**A lightweight web facade (one dependency: Flask)** that gives you a single login and a
+**A lightweight web facade (Flask, requests and the waitress server)** that gives you a single login and a
 single dashboard for your web services — it proxies the APIs of `nginx-webui`,
 `bind9-webui`, and any other backend you register, and renders every one of them
 in one place. No database, no build step, ~35 MB RAM.
@@ -232,7 +232,10 @@ installed via `install.sh`):
 | `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
 | `SECRET_KEY` | *(random per process)* | Secret used to sign the session cookie. Set a long random value so logins survive restarts |
 | `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated CIDRs whose `X-Forwarded-For` header is trusted for the login lockout |
-| `WEBUI_PORT` | `8080` | Host port the portal is published on |
+| `WEBUI_PORT` | `8080` | Port the portal listens on (and is published on in Docker) |
+| `LISTEN_HOST` | `0.0.0.0` | Address the server listens on (`127.0.0.1` = this machine only) |
+| `THREADS` | `8` | Worker threads of the waitress server (one process; requests run in parallel) |
+| `MAX_UPLOAD_MB` | `32` | Largest request accepted (backup restores pass through the portal); bigger ones get a 413 |
 | `BACKEND_TIMEOUT` | `30` | Seconds to wait for backend responses. Zone/config saves validate and reload BIND, so keep it generous |
 
 ---
@@ -282,6 +285,7 @@ The bundled backends match this out of the box:
 - **CSRF protection:** every `POST`/`PUT`/`DELETE`/`PATCH` must send the header `X-Webui-Request: 1` (the bundled frontend always does). A malicious page can't add that header to a cross-site request, so it can't make a logged-in browser change anything. Scripts calling the API directly must send it too.
 - Backend access goes through `host.docker.internal` / explicit URLs only — the portal never exposes or proxies arbitrary external hosts beyond the registered services (path-traversal safe).
 - `/healthz` and `/readyz` are open (probes); `/metrics` and every `/api/*` endpoint require auth.
+- Served by **waitress** (a production WSGI server), not Flask's development server: oversized requests are refused before they are buffered, and there is no `Server:` header.
 - No build step, no runtime downloads, no telemetry, no analytics.
 
 ---
