@@ -28,7 +28,15 @@ VIEWER_PW="viewer-$(openssl rand -hex 8)"
 
 pass() { printf '  ok   %s\n' "$*"; }
 skip() { printf '  skip %s\n' "$*"; }
-fail() { printf '  FAIL %s\n' "$*" >&2; exit 1; }
+# On GitHub Actions, also report a failure as an error annotation: those are
+# readable on the run page (and through the API) without downloading logs.
+annotate() {
+  [ "${GITHUB_ACTIONS:-}" = "true" ] || return 0
+  python3 -c 'import sys; t, m = sys.argv[1], sys.argv[2][-3500:]
+enc = lambda s: s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+print("::error title=%s::%s" % (enc(t).replace(":", "%3A").replace(",", "%2C"), enc(m)))' "$1" "$2"
+}
+fail() { printf '  FAIL %s\n' "$*" >&2; annotate "integration test failed" "$*"; exit 1; }
 
 cleanup() {
   local rc=$?
@@ -36,6 +44,7 @@ cleanup() {
     echo "--- portal logs" >&2
     docker logs "$PORTAL" >&2 2>&1 || true
     docker logs "$BACKEND" >&2 2>&1 || true
+    annotate "portal container log" "$(docker logs --tail 40 "$PORTAL" 2>&1 || echo 'no container')"
   fi
   docker rm -f "$PORTAL" "$BACKEND" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true

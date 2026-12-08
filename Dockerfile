@@ -14,7 +14,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py backends.py metrics.py registry.py system_info.py ./
+# Every top-level module (tests/ is a folder, so it stays out).
+COPY *.py ./
 COPY templates ./templates
 COPY static ./static
 
