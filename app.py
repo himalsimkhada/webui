@@ -1,4 +1,3 @@
-import hmac
 import ipaddress
 import logging
 import os
@@ -7,7 +6,8 @@ import time
 from collections import defaultdict
 from datetime import timedelta
 
-from flask import Flask, jsonify, request, render_template, session, Response
+from flask import Flask, Response, g, jsonify, render_template, request, session
+import accounts
 import backends
 import metrics
 import registry
@@ -15,16 +15,18 @@ import system_info
 
 app = Flask(__name__)
 log = logging.getLogger("webui")
-VERSION = "2.0.0"  # the release workflow checks the git tag against this
+VERSION = "2.1.0"  # the release workflow checks the git tag against this
 
 
 def _env_flag(name):
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-# Password gate. Logging in here gives control of every backend (the facade
-# holds each backend's API token), so with no WEBUI_PASSWORD the API refuses
-# requests unless ALLOW_NO_AUTH=true is set on purpose.
+# Logins are per user (accounts.py). WEBUI_PASSWORD creates the first admin
+# (user "admin") while there are no users; afterwards users are managed on
+# the Users page. With no users and no WEBUI_PASSWORD the API refuses
+# requests, unless ALLOW_NO_AUTH=true is set on purpose (then everyone is an
+# anonymous admin).
 WEBUI_PASSWORD = os.environ.get("WEBUI_PASSWORD", "").strip()
 ALLOW_NO_AUTH = _env_flag("ALLOW_NO_AUTH")
 
@@ -49,12 +51,6 @@ def _too_large(_e):
     mb = app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024)
     return jsonify({"ok": False, "error": f"Upload too large (limit {mb} MB, set MAX_UPLOAD_MB)"}), 413
 
-if not WEBUI_PASSWORD:
-    if ALLOW_NO_AUTH:
-        log.warning("Authentication is DISABLED (ALLOW_NO_AUTH=true). Anyone who can reach the portal controls every backend.")
-    else:
-        log.error("WEBUI_PASSWORD is not set: the API will reject requests. "
-                  "Set WEBUI_PASSWORD, or ALLOW_NO_AUTH=true to run without a password.")
 
 # Every state-changing request must carry this header. A browser can't add a
 # custom header to a cross-site request without a CORS preflight, which this
@@ -144,8 +140,78 @@ def _clear_failures(ip):
     _login_locked_until.pop(ip, None)
 
 
-def is_authenticated():
-    return bool(session.get("auth"))
+ANONYMOUS_ADMIN = {"id": None, "username": "anonymous", "role": "admin"}
+
+
+def _users_configured():
+    """True once a user exists; creates the first admin from WEBUI_PASSWORD."""
+    if accounts.user_count() > 0:
+        return True
+    return accounts.ensure_first_admin(WEBUI_PASSWORD) is not None
+
+
+def _current_user():
+    """The logged-in user (the anonymous admin when auth is off), else None.
+
+    A session names a user id and the user's session_version at login; a
+    changed password, role or disabled state bumps the version and ends it.
+    """
+    if "user" in g:
+        return g.user
+    user = None
+    if _users_configured():
+        uid = session.get("uid")
+        if uid is not None:
+            u = accounts.get_user(uid)
+            if u and not u["disabled"] and u["session_version"] == session.get("sv"):
+                user = u
+    elif ALLOW_NO_AUTH:
+        user = ANONYMOUS_ADMIN
+    g.user = user
+    return user
+
+
+def _user_view(user):
+    return {"username": user["username"], "role": user["role"]} if user else None
+
+
+def _proxy_subpath():
+    """The backend path of a proxy request, or None for other requests."""
+    if request.endpoint == "api_module_proxy" and request.view_args:
+        return request.view_args.get("subpath", "")
+    return None
+
+
+# Backend POSTs that change nothing (nginx -t, dig, zone preview, rndc stats):
+# viewers may use them, and they are not audited.
+READ_ONLY_POSTS = ("api/check", "api/control/check", "api/zone/preview", "api/dig", "api/control/stats")
+
+
+def _is_read():
+    if request.method in SAFE_METHODS:
+        return True
+    sub = _proxy_subpath()
+    return request.method == "POST" and sub is not None and sub.strip("/") in READ_ONLY_POSTS
+
+
+def _required_role():
+    """Lowest role allowed to make the current request."""
+    path, read = request.path, _is_read()
+    sub = _proxy_subpath()
+    if sub is not None:
+        last = sub.rstrip("/").rsplit("/", 1)[-1]
+        if last in ("backup", "restore"):
+            return "admin"      # backups hold private keys; restore replaces everything
+        if "/config/file/" in "/" + sub:
+            return "operator"   # config files can hold secrets (keys, tokens)
+        return "viewer" if read else "operator"
+    if path == "/api/me" or path.startswith("/api/me/"):
+        return "viewer"
+    if path.startswith("/api/users") or path.startswith("/api/audit"):
+        return "admin"
+    if path.startswith("/api/services/") and path.endswith("/test"):
+        return "viewer"         # a health probe changes nothing
+    return "viewer" if read else "admin"
 
 
 def _ok(data=None, msg=None):
@@ -187,14 +253,49 @@ def protect_endpoints():
         return None
     if request.endpoint in ("index", "static", "api_login", "api_session"):
         return None
-    if not WEBUI_PASSWORD:
-        if ALLOW_NO_AUTH:
-            return None
-        return _err("Authentication is not configured: set WEBUI_PASSWORD "
-                    "(or ALLOW_NO_AUTH=true to run without one)", code=503)
-    if not is_authenticated():
+    if not _users_configured() and not ALLOW_NO_AUTH:
+        return _err("No users yet: set WEBUI_PASSWORD to create the first admin "
+                    "(user 'admin'), or ALLOW_NO_AUTH=true to run without logins", code=503)
+    user = _current_user()
+    if user is None:
         return _err("Unauthorized", code=401)
+    sub = _proxy_subpath()
+    if sub is not None and any(seg in ("", ".", "..") for seg in sub.rstrip("/").split("/")):
+        # Keep the role check honest: no path tricks around "backup" etc.
+        return _err("Invalid backend path")
+    needed = _required_role()
+    if not accounts.role_at_least(user["role"], needed):
+        return _err(f"Your role ({user['role']}) can't do this; it needs {needed}", code=403)
     return None
+
+
+# Recorded by the routes themselves (they know the username tried).
+_AUDIT_SELF = ("api_login", "api_logout")
+
+
+@app.after_request
+def audit_changes(response):
+    """Record every change, and every backup download, in the audit log."""
+    if request.url_rule is None or request.endpoint in _AUDIT_SELF:
+        return response
+    user = g.get("user")
+    if user is None:
+        return response  # not logged in: nothing happened
+    sub = _proxy_subpath()
+    backup_read = sub is not None and sub.rstrip("/").endswith("backup")
+    if _is_read() and not backup_read:
+        return response
+    if sub is not None:
+        target = request.view_args.get("name", "") if request.view_args else ""
+        action = f"{request.method} {sub}"
+    else:
+        target, action = "", f"{request.method} {request.path}"
+    try:
+        accounts.record(user["username"], _client_ip(), action, target,
+                        response.status_code, g.get("audit_detail", ""))
+    except Exception:  # the change happened; never fail the response over the log
+        log.exception("Could not write the audit log")
+    return response
 
 
 @app.route("/")
@@ -239,40 +340,139 @@ def api_metrics_portal():
 
 @app.route("/api/session")
 def api_session():
-    if not WEBUI_PASSWORD:
+    if not _users_configured():
         if ALLOW_NO_AUTH:
-            return _ok({"auth": True, "auth_required": False})
+            return _ok({"auth": True, "auth_required": False, "user": _user_view(ANONYMOUS_ADMIN)})
         return _ok({"auth": False, "auth_required": True, "configured": False})
-    return _ok({"auth": is_authenticated(), "auth_required": True})
+    user = _current_user()
+    return _ok({"auth": user is not None, "auth_required": True, "user": _user_view(user)})
 
 
 @app.route("/api/login", methods=["POST"])
 def api_login():
-    if not WEBUI_PASSWORD:
+    if not _users_configured():
         if ALLOW_NO_AUTH:
             return _err("Authentication is not enabled")
-        return _err("Authentication is not configured: set WEBUI_PASSWORD on the portal", code=503)
+        return _err("No users yet: set WEBUI_PASSWORD on the portal to create the first admin", code=503)
     ip = _client_ip()
     remaining = _lockout_remaining(ip)
     if remaining > 0:
         return _err(f"Too many failed attempts. Try again in {max(1, -(-remaining // 60))} minute(s).", code=429)
     data = request.get_json(silent=True) or {}
-    password = data.get("password", "")
-    if not isinstance(password, str) or not hmac.compare_digest(
-            password.encode(), WEBUI_PASSWORD.encode()):
+    # Older clients send only a password: that was the admin's.
+    username = data.get("username") or "admin"
+    user = accounts.authenticate(username, data.get("password", ""))
+    if user is None:
         _record_failure(ip)
-        return _err("Incorrect password", code=401)
+        accounts.record(username if isinstance(username, str) else "?", ip, "login failed", status=401)
+        return _err("Incorrect username or password", code=401)
     _clear_failures(ip)
-    session["auth"] = True
+    session.clear()
+    session["uid"] = user["id"]
+    session["sv"] = user["session_version"]
     session.permanent = bool(data.get("remember", False))
     session.permanent_session_lifetime = app.config["PERMANENT_SESSION_LIFETIME"]
-    return _ok({"auth": True, "auth_required": True})
+    accounts.record(user["username"], ip, "login", status=200)
+    return _ok({"auth": True, "auth_required": True, "user": _user_view(user)})
 
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
+    user = _current_user()
+    if user is not None and user["id"] is not None:
+        accounts.record(user["username"], _client_ip(), "logout", status=200)
     session.clear()
     return _ok(msg="Logged out")
+
+
+# ── My account ──────────────────────────────────────────────────────────────
+
+@app.route("/api/me")
+def api_me():
+    return _ok(_user_view(_current_user()))
+
+
+@app.route("/api/me/password", methods=["POST"])
+def api_me_password():
+    user = _current_user()
+    if user["id"] is None:
+        return _err("Authentication is off; there is no account to change")
+    data = request.get_json(silent=True) or {}
+    if accounts.authenticate(user["username"], data.get("current", "")) is None:
+        return _err("Current password is incorrect", code=403)
+    try:
+        updated = accounts.update_user(user["id"], password=data.get("new"))
+    except ValueError as e:
+        return _err(str(e))
+    session["sv"] = updated["session_version"]  # keep this session; others end
+    g.audit_detail = "changed own password"
+    return _ok(msg="Password changed; your other sessions were logged out")
+
+
+# ── Users (admin) ───────────────────────────────────────────────────────────
+
+@app.route("/api/users", methods=["GET", "POST"])
+def api_users():
+    if request.method == "GET":
+        return _ok({"users": accounts.list_users(), "roles": list(accounts.ROLES)})
+    data = request.get_json(silent=True) or {}
+    try:
+        user = accounts.create_user(data.get("username", ""), data.get("password"),
+                                    data.get("role", "viewer"))
+    except ValueError as e:
+        return _err(str(e))
+    g.audit_detail = f"created {user['username']} ({user['role']})"
+    return _ok({k: v for k, v in user.items() if k != "session_version"}, msg="User created")
+
+
+@app.route("/api/users/<int:user_id>", methods=["PUT", "DELETE"])
+def api_user(user_id):
+    me = _current_user()
+    target = accounts.get_user(user_id)
+    if target is None:
+        return _err("Unknown user", code=404)
+    if request.method == "DELETE":
+        if user_id == me["id"]:
+            return _err("You can't delete your own account")
+        try:
+            accounts.delete_user(user_id)
+        except ValueError as e:
+            return _err(str(e))
+        g.audit_detail = f"deleted {target['username']}"
+        return _ok(msg="User deleted")
+    data = request.get_json(silent=True) or {}
+    changes = {}
+    if data.get("role") is not None:
+        changes["role"] = data["role"]
+    if data.get("disabled") is not None:
+        changes["disabled"] = bool(data["disabled"])
+    if data.get("password"):
+        changes["password"] = data["password"]
+    if user_id == me["id"] and changes.get("disabled"):
+        return _err("You can't disable your own account")
+    try:
+        user = accounts.update_user(user_id, **changes)
+    except ValueError as e:
+        return _err(str(e))
+    if user_id == me["id"]:
+        session["sv"] = user["session_version"]  # an admin editing themselves stays in
+    said = [f"role={changes['role']}" if "role" in changes else "",
+            ("disabled" if changes["disabled"] else "enabled") if "disabled" in changes else "",
+            "password reset" if "password" in changes else ""]
+    g.audit_detail = f"{target['username']}: " + ", ".join(x for x in said if x) if any(said) else target["username"]
+    return _ok({k: v for k, v in user.items() if k != "session_version"}, msg="User updated")
+
+
+# ── Audit log (admin) ───────────────────────────────────────────────────────
+
+@app.route("/api/audit")
+def api_audit():
+    return _ok(accounts.query(
+        limit=request.args.get("limit", 100, type=int),
+        before=request.args.get("before", type=int),
+        user=request.args.get("user") or None,
+        text=request.args.get("q") or None,
+    ))
 
 
 # ── Dashboard ───────────────────────────────────────────────────────────────
@@ -448,6 +648,7 @@ def api_module_proxy(name, subpath):
         resp = backends.call(
             name, request.method, subpath,
             params=request.args, json_body=json_body, form=form, files=files,
+            user=_current_user()["username"],
         )
     except backends.BackendError as e:
         return _err(str(e))
@@ -495,6 +696,12 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     opts = _server_options()
+    if not _users_configured():
+        if ALLOW_NO_AUTH:
+            log.warning("Authentication is DISABLED (ALLOW_NO_AUTH=true). Anyone who can reach the portal controls every backend.")
+        else:
+            log.error("No users and no WEBUI_PASSWORD: the API will reject requests. "
+                      "Set WEBUI_PASSWORD to create the first admin (user 'admin').")
     log.info("webui portal listening on %s:%s (%s threads)", opts["host"], opts["port"], opts["threads"])
     serve(app, **opts)
 

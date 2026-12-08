@@ -15,7 +15,10 @@
       <button class="nav-btn" data-view="services" onclick="switchView('services')">Services</button>
       <button class="nav-btn" data-view="nginx" onclick="switchView('nginx')">Nginx</button>
       <button class="nav-btn" data-view="bind" onclick="switchView('bind')">BIND</button>
+      <button class="nav-btn admin-only" data-view="users" onclick="switchView('users')">Users</button>
+      <button class="nav-btn admin-only" data-view="audit" onclick="switchView('audit')">Audit log</button>
     </nav>
+    <button class="nav-btn user-chip hidden" id="user-chip" onclick="openAccount()" title="Your account"></button>
     <button class="nav-btn logout-btn hidden" id="logout-btn" onclick="logout()" title="Log out">Log out</button>
     <button class="theme-toggle" onclick="toggleTheme()" title="Toggle theme" id="theme-btn">&#9790;</button>
   </div>
@@ -25,10 +28,12 @@
 <section id="view-login" class="view login-view hidden">
   <div class="card login-card">
     <h2 class="login-title">Web UI <span class="dim">Admin</span></h2>
-    <p class="login-msg">Enter the UI password to continue. Sessions auto-logout after 30 minutes. After 5 failed attempts, login is locked for 15 minutes.</p>
+    <p class="login-msg">Log in with your portal account. Sessions auto-logout after 30 minutes. After 5 failed attempts, login is locked for 15 minutes.</p>
     <div class="login-form">
+      <label for="login-username">Username</label>
+      <input type="text" id="login-username" placeholder="admin" autocomplete="username" autocapitalize="none" spellcheck="false" />
       <label for="login-password">Password</label>
-      <input type="password" id="login-password" placeholder="UI password" autocomplete="current-password" />
+      <input type="password" id="login-password" placeholder="Password" autocomplete="current-password" onkeydown="if (event.key === 'Enter') login()" />
       <label class="login-remember">
         <input type="checkbox" id="login-remember" /> Remember me for 30 minutes
       </label>
@@ -67,12 +72,51 @@
           <h3>Services</h3>
           <div id="services-note" class="small-text"></div>
         </div>
-        <button class="primary" onclick="openAddService()">Register service</button>
+        <button class="primary admin-only" onclick="openAddService()">Register service</button>
       </div>
       <table>
         <thead><tr><th>Name</th><th>Type</th><th>URL</th><th>Status</th><th>Actions</th></tr></thead>
         <tbody id="services-body"></tbody>
       </table>
+    </div>
+  </section>
+
+  <!-- Users (admin) -->
+  <section id="view-users" class="view">
+    <div class="card">
+      <div class="section-head">
+        <div>
+          <h3>Users</h3>
+          <div class="small-text">viewer: read only &middot; operator: also change nginx and BIND &middot; admin: also services, users, backups and the audit log</div>
+        </div>
+        <button class="primary" onclick="openAddUser()">Add user</button>
+      </div>
+      <table>
+        <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Last login</th><th>Actions</th></tr></thead>
+        <tbody id="users-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Audit log (admin) -->
+  <section id="view-audit" class="view">
+    <div class="card">
+      <div class="section-head">
+        <div>
+          <h3>Audit log</h3>
+          <div class="small-text">Every change, login and backup download. Request contents are never stored.</div>
+        </div>
+        <div class="btn-row" style="margin:0">
+          <input id="audit-user" placeholder="user" style="width:9em" onkeydown="if (event.key === 'Enter') loadAudit()">
+          <input id="audit-q" placeholder="search action or target" style="width:16em" onkeydown="if (event.key === 'Enter') loadAudit()">
+          <button class="secondary" onclick="loadAudit()">Filter</button>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Time</th><th>User</th><th>From</th><th>Action</th><th>Service</th><th>Result</th><th>Detail</th></tr></thead>
+        <tbody id="audit-body"></tbody>
+      </table>
+      <div class="card-actions"><button class="secondary hidden" id="audit-more" onclick="loadAudit(true)">Older entries</button></div>
     </div>
   </section>
 

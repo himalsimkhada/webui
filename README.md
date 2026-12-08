@@ -65,6 +65,12 @@ curl -fsSL https://raw.githubusercontent.com/himalsimkhada/webui/main/install.sh
 > `ghcr.io/himalsimkhada/nginx-webui` and `ghcr.io/himalsimkhada/bind9-webui`;
 > all compose files now use the `:2` tag.
 
+> **Upgrading to 2.1 (users):** nothing to do. On first start the portal
+> creates user `admin` with your current `WEBUI_PASSWORD`; log in with that
+> username and password. Add more people on the *Users* page. From then on
+> passwords live in the portal's database, so changing `WEBUI_PASSWORD` no
+> longer changes the admin password (change it under your name in the header).
+
 ---
 
 ## Table of Contents
@@ -110,7 +116,9 @@ pleasant.
 | **Full BIND9 dashboard** | The *BIND* page manages zones (add/edit/index zones, records, raw zone files, dig, host mapper, config files), rndc controls and logs — fed by the `bind9-webui` backend. |
 | **Built-in metrics** | `/metrics`, `/healthz`, `/readyz` (Prometheus text, dependency-free) for this portal, plus aggregated backend metrics on the dashboard. |
 | **System status** | Host uptime, load, CPU cores, memory/swap/disk usage. |
-| **Access protection** | Portal password, per-backend API tokens kept server-side, 30-min *remember me* auto-logout, brute-force lockout (5 failures → 15 min), dark/light mode. |
+| **Users and roles** | Personal accounts as *viewer* (read only), *operator* (also change nginx and BIND) or *admin* (also services, users, backups). |
+| **Audit log** | Every change, login and backup download with user, address, time and result; filterable in the UI. |
+| **Access protection** | Per-backend API tokens kept server-side, 30-min *remember me* auto-logout, brute-force lockout (5 failures → 15 min), dark/light mode. |
 
 ---
 
@@ -138,7 +146,8 @@ You'll be asked which deployment you want:
   2) Manual   - admin facade installed directly on this machine
 ```
 
-Open http://localhost:8080 and log in with the password you chose. Then, on
+Open http://localhost:8080 and log in as `admin` with the password you chose
+(`WEBUI_PASSWORD`). Add accounts for other people on the *Users* page. Then, on
 the *Services* page, paste each backend's API token (its installer prints it).
 When a backend installer launches this one, that backend is connected already.
 
@@ -229,9 +238,11 @@ installed via `install.sh`):
 |----------|---------|---------|
 | `PORTAL_MODULES` | `nginx=http://host.docker.internal:8400,bind=http://host.docker.internal:5000` | Comma-separated `name=base_url` list that **seeds** the service registry on first run |
 | `SERVICE_REGISTRY_FILE` | `services.json` | Where registered services persist (a named volume `/data/services.json` in Docker) |
-| `WEBUI_PASSWORD` | *(empty = API refuses requests)* | Password for logging in to the portal (backends don't use it) |
+| `WEBUI_PASSWORD` | *(empty)* | Password of the first admin (user `admin`), created when there are no users yet. Ignored afterwards. With no users and no password the API refuses requests |
+| `WEBUI_DB` | `webui.db` next to `SERVICE_REGISTRY_FILE` | SQLite file with users and the audit log (`/data/webui.db` in Docker, mode 600) |
+| `AUDIT_RETENTION_DAYS` | `365` | Audit entries older than this are deleted |
 | `PORTAL_TOKEN_<NAME>` | *(empty)* | API token of a module seeded from `PORTAL_MODULES` (e.g. `PORTAL_TOKEN_NGINX`); first run only |
-| `ALLOW_NO_AUTH` | `false` | Set to `true` to run without a password on purpose (trusted networks only) |
+| `ALLOW_NO_AUTH` | `false` | With no users, `true` lets everyone in as an anonymous admin (trusted networks only) |
 | `SECRET_KEY` | *(random per process)* | Secret used to sign the session cookie. Set a long random value so logins survive restarts |
 | `TRUSTED_PROXIES` | loopback + private ranges | Comma-separated CIDRs whose `X-Forwarded-For` header is trusted for the login lockout |
 | `WEBUI_PORT` | `8080` | Port the portal listens on (and is published on in Docker) |
@@ -284,10 +295,12 @@ The bundled backends match this out of the box:
   interface by default, and logging in gives control of every backend. Allow
   only your admin network in the firewall, or put the portal behind a VPN or a
   TLS reverse proxy.
-- Authentication is a single portal password compared against the configured `WEBUI_PASSWORD` — no user database. It is not shared with the backends.
+- **Users and roles.** Each person logs in with their own account; passwords are stored as scrypt hashes in `webui.db` (mode 600). Roles are enforced by the server: *viewer* reads; *operator* also changes nginx/BIND and reads their config files (which can hold secrets); *admin* also manages services, users, backups and restores, and reads the audit log. The last active admin can't be removed, demoted or disabled. Changing a user's password, role or disabled state logs out their sessions.
+- **Audit log.** Every change (allowed or refused), login, failed login and backup download is recorded with user, address, time and HTTP status. Request bodies are never stored, since they can hold keys and tokens. The portal also tells each backend who acted (`X-Webui-User`), so the backends' own logs name the user.
+- Logins take as long for unknown usernames as for wrong passwords, so usernames can't be probed by timing.
 - Each backend has its own API token, stored in `SERVICE_REGISTRY_FILE` (mode 600) and sent only server-to-server. The API never returns it (services show `has_token` instead). A leaked token unlocks one backend, not all of them.
 - Tokens travel over plain HTTP unless the service URL is `https://`. For backends on other machines, use TLS or a private network.
-- Logging in to the portal gives control of every backend, so it refuses API requests when `WEBUI_PASSWORD` is empty (unless `ALLOW_NO_AUTH=true`).
+- With no users and no `WEBUI_PASSWORD`, the portal refuses API requests (unless `ALLOW_NO_AUTH=true`).
 - Sessions use a signed `HttpOnly`, `SameSite=Lax` cookie. There is no fixed fallback `SECRET_KEY`: without one, a random key is used. **Brute-force lockout** (5 failed logins → 15 min block) uses the real client IP; `X-Forwarded-For` is only trusted from `TRUSTED_PROXIES`.
 - **CSRF protection:** every `POST`/`PUT`/`DELETE`/`PATCH` must send the header `X-Webui-Request: 1` (the bundled frontend always does). A malicious page can't add that header to a cross-site request, so it can't make a logged-in browser change anything. Scripts calling the API directly must send it too.
 - Backend access goes through `host.docker.internal` / explicit URLs only — the portal never exposes or proxies arbitrary external hosts beyond the registered services (path-traversal safe).
@@ -302,8 +315,13 @@ The bundled backends match this out of the box:
 | Method | Endpoint | Description |
 |---|---|---|
 | GET | `/api/session` | Auth state |
-| POST | `/api/login` | Login (shared password) |
+| POST | `/api/login` | Login (`username`, `password`, `remember`) |
 | POST | `/api/logout` | Logout |
+| GET | `/api/me` | The logged-in user and role |
+| POST | `/api/me/password` | Change your password (`current`, `new`) |
+| GET · POST | `/api/users` | List / create users (admin; POST body: `username`, `password`, `role`) |
+| PUT · DELETE | `/api/users/<id>` | Change `role`, `disabled` or `password` / delete a user (admin) |
+| GET | `/api/audit` | Audit log, newest first (admin; `limit`, `before`, `user`, `q`) |
 | GET | `/api/system` | Host status (uptime/load/mem/disk) |
 | GET · POST | `/api/services` | List / register backend services (POST body: `name`, `type`, `url`, `token`) |
 | PUT · DELETE | `/api/services/<name>` | Update / remove a service (omit `token` to keep it, `""` to remove it) |
@@ -331,7 +349,7 @@ node --check static/app.js  # frontend syntax check (optional)
 tests/integration/run.sh  # build the image, run it, drive it like a browser (needs Docker)
 ```
 
-The suite covers the service registry, per-backend tokens, auth + lockout,
+The suite covers users, roles and the audit log, the service registry, per-backend tokens, auth + lockout,
 system info, and the metrics/health probes.
 
 **CI** (GitHub Actions, every push and PR) runs ruff and shellcheck, the test
@@ -358,7 +376,8 @@ publishes only that tag and marks the release as a pre-release.
 
 ```
 webui/
-├── app.py            # Flask facade — auth, dashboard, proxy, probes
+├── app.py            # Flask facade — auth, roles, dashboard, proxy, probes
+├── accounts.py       # users and the audit log (SQLite, webui.db)
 ├── backends.py       # proxy client (bearer tokens), module map from the registry
 ├── registry.py       # persistent service registry (services.json, UI-managed)
 ├── metrics.py        # dependency-free prometheus metrics

@@ -74,15 +74,28 @@ async function api(path, opts = {}) {
 // ── session handling ──────────────────────────────────────────────────────
 let AUTHD = null;
 
+// The logged-in user ({username, role}); the server enforces roles, the UI
+// only hides what a role can't use.
+let ME = null;
+const ROLE_RANK = { viewer: 0, operator: 1, admin: 2 };
+function can(role) { return !!ME && ROLE_RANK[ME.role] >= ROLE_RANK[role]; }
+
 function showLogin() {
+  ME = null;
   $("view-login").classList.remove("hidden");
   $("app-main").classList.add("hidden");
   $("logout-btn").classList.add("hidden");
+  $("user-chip").classList.add("hidden");
 }
-function showApp() {
+function showApp(user) {
+  ME = user || ME;
+  document.body.dataset.role = ME ? ME.role : "";
   $("view-login").classList.add("hidden");
   $("app-main").classList.remove("hidden");
-  $("logout-btn").classList.remove("hidden");
+  $("logout-btn").classList.toggle("hidden", !AUTHD || AUTHD.auth_required === false);
+  const chip = $("user-chip");
+  chip.textContent = ME ? `${ME.username} · ${ME.role}` : "";
+  chip.classList.toggle("hidden", !ME || (AUTHD && AUTHD.auth_required === false));
 }
 
 async function init() {
@@ -97,21 +110,28 @@ async function init() {
       return;
     }
     if (!AUTHD.auth) { showLogin(); return; }
-    showApp();
+    showApp(AUTHD.user);
     const saved = restoreView();
-    const v = saved && ["dashboard", "services", "nginx", "bind"].includes(saved.v) ? saved.v : "dashboard";
+    const views = ["dashboard", "services", "nginx", "bind"].concat(can("admin") ? ["users", "audit"] : []);
+    const v = saved && views.includes(saved.v) ? saved.v : "dashboard";
     if (v === "bind" && saved.sub) BZ.sub = saved.sub;
     switchView(v);
   } catch (e) { showLogin(); }
 }
 async function login() {
   try {
-    await api("/api/login", {
+    const r = await api("/api/login", {
       method: "POST",
-      body: JSON.stringify({ password: $("login-password").value, remember: $("login-remember").checked }),
+      body: JSON.stringify({
+        username: $("login-username").value.trim() || "admin",
+        password: $("login-password").value,
+        remember: $("login-remember").checked,
+      }),
     });
     $("login-error").classList.add("hidden");
-    showApp();
+    $("login-password").value = "";
+    AUTHD = r.data;
+    showApp(r.data.user);
     switchView("dashboard");
   } catch (e) {
     $("login-error").textContent = e.message;
@@ -174,6 +194,8 @@ function switchView(view) {
   if (view === "services") { loadServices(); }
   if (view === "nginx") enterNginx();
   if (view === "bind") enterBind();
+  if (view === "users") loadUsers();
+  if (view === "audit") loadAudit();
   saveView();
 }
 
@@ -387,11 +409,11 @@ async function loadServices() {
         <td><span class="badge ${cls}" title="${esc(s.error || "")}">${status}</span>${authBadge(s)}</td>
         <td class="btn-row" style="margin:0">
           ${manage ? `<button class="secondary" onclick="openModule(${jsArg(s.name)},${jsArg(s.type)})">Manage</button>` : ""}
-          <button class="secondary" onclick="openEditService(${jsArg(s.name)})">Edit</button>
+          <button class="secondary admin-only" onclick="openEditService(${jsArg(s.name)})">Edit</button>
           <button class="secondary" onclick="viewModule(${jsArg(s.name)})">Metrics</button>
           <button class="secondary" onclick="testService(${jsArg(s.name)})">Test</button>
-          <button class="secondary" onclick="toggleService(${jsArg(s.name)})">${s.enabled ? "Disable" : "Enable"}</button>
-          <button class="danger" onclick="deleteService(${jsArg(s.name)})">Delete</button>
+          <button class="secondary admin-only" onclick="toggleService(${jsArg(s.name)})">${s.enabled ? "Disable" : "Enable"}</button>
+          <button class="danger admin-only" onclick="deleteService(${jsArg(s.name)})">Delete</button>
         </td>
       </tr>`;
     }).join("") || `<tr><td colspan="5" class="small-text">No services registered.</td></tr>`;
@@ -1849,3 +1871,161 @@ $("bmapper-file").addEventListener("change", function () {
 });
 
 init();
+
+// ── my account ──────────────────────────────────────────────────────────────
+function openAccount() {
+  if (!ME) return;
+  openModal("Your account · " + ME.username, `
+    <div class="modal-form">
+      <p class="small-text">Role: <b>${esc(ME.role)}</b>. Changing your password logs out your other sessions.</p>
+      <div class="field"><label>Current password</label>
+        <input type="password" id="acct-current" autocomplete="current-password" autofocus></div>
+      <div class="form-row">
+        <div class="field"><label>New password</label>
+          <input type="password" id="acct-new" autocomplete="new-password" placeholder="at least 10 characters"></div>
+        <div class="field"><label>Repeat new password</label>
+          <input type="password" id="acct-new2" autocomplete="new-password"></div>
+      </div>
+      <div id="acct-error" class="status-error hidden"></div>
+      <div class="modal-actions">
+        <button class="secondary" onclick="closeModal()">Cancel</button>
+        <button class="primary" onclick="changeMyPassword()">Change password</button>
+      </div>
+    </div>`);
+}
+async function changeMyPassword() {
+  const err = $("acct-error");
+  const fail = (m) => { err.textContent = m; err.classList.remove("hidden"); };
+  if ($("acct-new").value !== $("acct-new2").value) { fail("The new passwords don't match."); return; }
+  try {
+    const r = await api("/api/me/password", {
+      method: "POST", body: JSON.stringify({ current: $("acct-current").value, new: $("acct-new").value }),
+    });
+    closeModal();
+    toast(r.message || "Password changed");
+  } catch (e) { fail(e.message); }
+}
+
+// ── users (admin) ───────────────────────────────────────────────────────────
+let USERS = [];
+const ROLES = ["viewer", "operator", "admin"];
+
+function fmtTime(ts) {
+  if (!ts) return "never";
+  return new Date(ts * 1000).toLocaleString();
+}
+function roleOptions(selected) {
+  return ROLES.map((r) => `<option value="${r}" ${r === selected ? "selected" : ""}>${r}</option>`).join("");
+}
+
+async function loadUsers() {
+  try {
+    USERS = (await api("/api/users")).data.users;
+  } catch (e) { toast(e.message, false); return; }
+  $("users-body").innerHTML = USERS.map((u) => {
+    const me = ME && u.username === ME.username;
+    return `<tr>
+      <td>${esc(u.username)}${me ? ' <span class="small-text">(you)</span>' : ""}</td>
+      <td><span class="badge type-badge">${esc(u.role)}</span></td>
+      <td><span class="badge ${u.disabled ? "red" : "green"}">${u.disabled ? "disabled" : "active"}</span></td>
+      <td class="small-text">${esc(fmtTime(u.last_login))}</td>
+      <td class="btn-row" style="margin:0">
+        <button class="secondary" onclick="openEditUser(${u.id})">Edit</button>
+        ${me ? "" : `<button class="secondary" onclick="toggleUser(${u.id})">${u.disabled ? "Enable" : "Disable"}</button>
+        <button class="danger" onclick="deleteUser(${u.id})">Delete</button>`}
+      </td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="small-text">No users.</td></tr>`;
+}
+
+function userForm(u) {
+  return `
+    <div class="modal-form">
+      <div class="form-row">
+        <div class="field"><label>Username</label>
+          <input id="user-name" value="${u ? esc(u.username) : ""}" ${u ? "disabled" : 'autofocus placeholder="e.g. alice"'} autocapitalize="none" spellcheck="false">
+          <span class="svc-hint">Lowercase letters, digits, '.', '_' or '-'.</span></div>
+        <div class="field"><label>Role</label>
+          <select id="user-role">${roleOptions(u ? u.role : "viewer")}</select></div>
+      </div>
+      <div class="field"><label>${u ? "New password (leave empty to keep)" : "Password"}</label>
+        <input type="password" id="user-password" autocomplete="new-password" placeholder="at least 10 characters">
+        ${u ? '<span class="svc-hint">Changing the role or password logs the user out.</span>' : ""}</div>
+      <div id="user-error" class="status-error hidden"></div>
+      <div class="modal-actions">
+        <button class="secondary" onclick="closeModal()">Cancel</button>
+        <button class="primary" onclick="${u ? `saveUser(${u.id})` : "addUser()"}">${u ? "Save" : "Add user"}</button>
+      </div>
+    </div>`;
+}
+function userFail(m) { const e = $("user-error"); e.textContent = m; e.classList.remove("hidden"); }
+
+function openAddUser() { openModal("Add user", userForm(null)); }
+function openEditUser(id) {
+  const u = USERS.find((x) => x.id === id);
+  if (u) openModal("Edit user · " + u.username, userForm(u));
+}
+async function addUser() {
+  try {
+    await api("/api/users", { method: "POST", body: JSON.stringify({
+      username: $("user-name").value.trim(), role: $("user-role").value, password: $("user-password").value,
+    }) });
+    closeModal(); toast("User added"); loadUsers();
+  } catch (e) { userFail(e.message); }
+}
+async function saveUser(id) {
+  const body = { role: $("user-role").value };
+  if ($("user-password").value) body.password = $("user-password").value;
+  try {
+    await api(`/api/users/${id}`, { method: "PUT", body: JSON.stringify(body) });
+    closeModal(); toast("User saved");
+    const u = USERS.find((x) => x.id === id);
+    if (u && ME && u.username === ME.username && body.role !== ME.role) { init(); return; }
+    loadUsers();
+  } catch (e) { userFail(e.message); }
+}
+async function toggleUser(id) {
+  const u = USERS.find((x) => x.id === id);
+  if (!u) return;
+  try {
+    await api(`/api/users/${id}`, { method: "PUT", body: JSON.stringify({ disabled: !u.disabled }) });
+    toast(u.disabled ? "User enabled" : "User disabled; their sessions ended"); loadUsers();
+  } catch (e) { toast(e.message, false); }
+}
+async function deleteUser(id) {
+  const u = USERS.find((x) => x.id === id);
+  if (!u || !confirm(`Delete user ${u.username}? This can't be undone.`)) return;
+  try {
+    await api(`/api/users/${id}`, { method: "DELETE" });
+    toast("User deleted"); loadUsers();
+  } catch (e) { toast(e.message, false); }
+}
+
+// ── audit log (admin) ───────────────────────────────────────────────────────
+let AUDIT_OLDEST = null;
+const AUDIT_PAGE = 100;
+
+async function loadAudit(more = false) {
+  const params = new URLSearchParams({ limit: AUDIT_PAGE });
+  const user = $("audit-user").value.trim();
+  const q = $("audit-q").value.trim();
+  if (user) params.set("user", user);
+  if (q) params.set("q", q);
+  if (more && AUDIT_OLDEST) params.set("before", AUDIT_OLDEST);
+  let rows;
+  try { rows = (await api("/api/audit?" + params)).data; } catch (e) { toast(e.message, false); return; }
+  const html = rows.map((e) => {
+    const ok = e.status >= 200 && e.status < 400;
+    return `<tr>
+      <td class="small-text" style="white-space:nowrap">${esc(new Date(e.ts * 1000).toLocaleString())}</td>
+      <td>${esc(e.username)}</td>
+      <td class="small-text">${esc(e.ip)}</td>
+      <td><code>${esc(e.action)}</code></td>
+      <td>${esc(e.target)}</td>
+      <td><span class="badge ${ok ? "green" : "red"}">${esc(e.status)}</span></td>
+      <td class="small-text">${esc(e.detail)}</td></tr>`;
+  }).join("");
+  if (more) $("audit-body").insertAdjacentHTML("beforeend", html);
+  else $("audit-body").innerHTML = html || `<tr><td colspan="7" class="small-text">No entries.</td></tr>`;
+  if (rows.length) AUDIT_OLDEST = rows[rows.length - 1].id;
+  $("audit-more").classList.toggle("hidden", rows.length < AUDIT_PAGE);
+}

@@ -393,3 +393,7 @@ button#login-btn { padding: 10px; font-weight: 600; background: var(--primary); 
 .log-info { color: var(--muted); }
 .log-warn { color: var(--yellow); }
 .log-error { color: var(--red); }
+/* Role-gated controls: the server enforces roles; this only hides what a
+   role can't use. */
+body:not([data-role="admin"]) .admin-only { display: none !important; }
+.user-chip { font-size: 12px; opacity: .85; }

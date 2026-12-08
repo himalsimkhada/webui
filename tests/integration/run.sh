@@ -22,6 +22,9 @@ BASE="http://127.0.0.1:$PORT"
 PASSWORD="ci-$(openssl rand -hex 8)"
 TOKEN="$(openssl rand -hex 32)"
 JAR="$(mktemp)"
+ADMIN_JAR="$JAR"
+VIEWER_JAR="$(mktemp)"
+VIEWER_PW="viewer-$(openssl rand -hex 8)"
 
 pass() { printf '  ok   %s\n' "$*"; }
 skip() { printf '  skip %s\n' "$*"; }
@@ -36,7 +39,7 @@ cleanup() {
   fi
   docker rm -f "$PORTAL" "$BACKEND" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
-  rm -f "$JAR"
+  rm -f "$ADMIN_JAR" "$VIEWER_JAR"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -96,8 +99,9 @@ CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/services")"
 expect_code 401 "API needs a login"
 call POST /api/login '{"password": "wrong"}'
 expect_code 401 "wrong password is refused"
-call POST /api/login "{\"password\": \"$PASSWORD\"}"
-expect_code 200 "login"
+call POST /api/login "{\"username\": \"admin\", \"password\": \"$PASSWORD\"}"
+expect_code 200 "login as the first admin (from WEBUI_PASSWORD)"
+[ "$(field 'd["data"]["user"]["role"]')" = "admin" ] || fail "first user is not an admin: $BODY"
 CODE="$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -X POST -H 'Content-Type: application/json' \
   --data '{"name": "x", "url": "http://x:1"}' "$BASE/api/services")"
 expect_code 403 "a write without the CSRF header is refused"
@@ -117,6 +121,38 @@ expect_code 200 "update a service"
 mode="$(docker exec "$PORTAL" stat -c '%a' /data/services.json)"
 [ "$mode" = "600" ] || fail "services.json mode is $mode, not 600"
 pass "services.json is owner-only"
+
+echo "==> Users and the audit log"
+call POST /api/users "{\"username\": \"vera\", \"password\": \"$VIEWER_PW\", \"role\": \"viewer\"}"
+expect_code 200 "admin creates a viewer"
+mode="$(docker exec "$PORTAL" stat -c '%a' /data/webui.db)"
+[ "$mode" = "600" ] || fail "webui.db mode is $mode, not 600"
+pass "webui.db is owner-only"
+JAR="$VIEWER_JAR"
+call POST /api/login "{\"username\": \"vera\", \"password\": \"$VIEWER_PW\"}"
+expect_code 200 "the viewer logs in"
+call GET /api/services
+expect_code 200 "the viewer can read"
+call PUT /api/services/nginx '{"enabled": true}'
+expect_code 403 "the viewer can't change services"
+call GET /api/audit
+expect_code 403 "the viewer can't read the audit log"
+JAR="$ADMIN_JAR"
+call GET "/api/audit?user=vera"
+expect_code 200 "admin reads the audit log"
+[ "$(field '[e["action"] for e in d["data"]][:2]')" = "['PUT /api/services/nginx', 'login']" ] \
+  || fail "audit log is missing the viewer's attempt: $BODY"
+[ "$(field 'd["data"][0]["status"]')" = "403" ] || fail "audit log has the wrong status: $BODY"
+pass "the refused change and the login are in the audit log"
+docker restart "$PORTAL" >/dev/null
+for _ in $(seq 1 30); do
+  curl -fs "$BASE/healthz" >/dev/null 2>&1 && break
+  sleep 1
+done
+call POST /api/login "{\"username\": \"admin\", \"password\": \"$PASSWORD\"}"
+call GET "/api/audit?user=vera"
+[ "$(field 'len(d["data"])')" -ge 2 ] || fail "audit log lost on restart: $BODY"
+pass "users and the audit log survive a restart"
 
 if [ -n "$WITH_BACKEND" ]; then
   echo "==> Portal -> nginx-webui"

@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import accounts  # noqa: E402
 import app as a  # noqa: E402
 import backends  # noqa: E402
 import registry  # noqa: E402
@@ -28,6 +29,8 @@ def client(tmp_path, monkeypatch):
     a._login_locked_until.clear()
     a.app.config["TESTING"] = True
     monkeypatch.setattr(registry, "SERVICE_REGISTRY_FILE", str(tmp_path / "services.json"))
+    monkeypatch.setattr(accounts, "DB_PATH", str(tmp_path / "webui.db"))
+    accounts.reset_cache()
     monkeypatch.setenv("PORTAL_MODULES", "")
     registry.reset()
     backends.sync_modules()
@@ -457,7 +460,8 @@ def test_server_options_ignore_bad_numbers(monkeypatch):
     assert a._server_options()["threads"] == 1
 
 
-def test_main_runs_waitress(monkeypatch):
+def test_main_runs_waitress(monkeypatch, tmp_path):
+    monkeypatch.setattr(accounts, "DB_PATH", str(tmp_path / "webui.db"))
     import waitress
     seen = {}
     monkeypatch.setattr(waitress, "serve", lambda app, **kw: seen.update(app=app, **kw))

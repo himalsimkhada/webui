@@ -124,15 +124,22 @@ def raw_metrics(name):
     return r.text
 
 
-def call(name, method, path, params=None, json_body=None, form=None, files=None):
-    """Proxy a request to a backend with its API token."""
+def call(name, method, path, params=None, json_body=None, form=None, files=None, user=None):
+    """Proxy a request to a backend with its API token.
+
+    `user` (the portal user acting) goes in X-Webui-User, so the backend's own
+    log names who made a change. It is informational: the token is the auth.
+    """
     if name not in MODULES:
         raise BackendError(f"Unknown module '{name}'")
     url = MODULES[name] + "/" + path.lstrip("/")
+    headers = _auth_headers(name)
+    if user:
+        headers["X-Webui-User"] = user
     try:
         return _session(name).request(
             method, url, params=params, json=json_body, data=form, files=files,
-            headers=_auth_headers(name), timeout=BACKEND_TIMEOUT,
+            headers=headers, timeout=BACKEND_TIMEOUT,
         )
     except requests.RequestException as e:
         raise BackendError(f"{name} unreachable: {e}") from e
