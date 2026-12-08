@@ -2029,3 +2029,138 @@ async function loadAudit(more = false) {
   if (rows.length) AUDIT_OLDEST = rows[rows.length - 1].id;
   $("audit-more").classList.toggle("hidden", rows.length < AUDIT_PAGE);
 }
+
+
+// ── new site flow: nginx site + DNS record in one go ────────────────────────
+// The portal runs the steps (POST /api/flows/new-site) and undoes the ones
+// already done if a later one fails.
+async function openFlowSite() {
+  await loadServicesSilently();
+  const ngx = servicesOf("nginx"), bnd = servicesOf("bind");
+  if (!ngx.length || !bnd.length) {
+    toast("Register an nginx and a BIND service first (Services page).", false);
+    return;
+  }
+  const opts = (list, cur) => list.map((s) => `<option value="${esc(s.name)}" ${s.name === cur ? "selected" : ""}>${esc(s.name)}</option>`).join("");
+  openModal("New site · DNS + nginx", `
+    <div class="modal-form">
+      <p class="small-text">Creates the nginx reverse-proxy site, checks and reloads nginx, then adds the DNS record.
+        If any step fails, the earlier ones are undone.</p>
+      <div class="form-row">
+        <div class="field"><label>Hostname</label>
+          <input id="flow-host" placeholder="app.example.com" autofocus oninput="flowPickZone()" autocapitalize="none" spellcheck="false"></div>
+        <div class="field"><label>Upstream</label>
+          <input id="flow-upstream" placeholder="http://10.0.0.5:3000"></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>nginx service</label>
+          <select id="flow-nginx" onchange="flowLoadCerts()">${opts(ngx, currentModule("nginx"))}</select></div>
+        <div class="field"><label>BIND service</label>
+          <select id="flow-bind" onchange="flowLoadZones()">${opts(bnd, currentModule("bind"))}</select></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Zone</label>
+          <select id="flow-zone"></select>
+          <span class="svc-hint">Picked from the hostname; change it if needed.</span></div>
+        <div class="field"><label>DNS record</label>
+          <div style="display:flex;gap:6px">
+            <select id="flow-rtype" style="width:6.5em"><option>A</option><option>AAAA</option><option>CNAME</option></select>
+            <input id="flow-rvalue" placeholder="IP of the nginx server">
+          </div></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label>Certificate (optional)</label>
+          <select id="flow-cert"><option value="">none (HTTP only)</option></select>
+          <span class="svc-hint">From nginx's saved certificates. Let's Encrypt is coming later.</span></div>
+        <div class="field"><label>&nbsp;</label>
+          <label class="svc-check"><input type="checkbox" id="flow-ws"> WebSocket support</label>
+          <label class="svc-check"><input type="checkbox" id="flow-redirect" checked> Redirect HTTP to HTTPS (with a certificate)</label></div>
+      </div>
+      <div id="flow-steps" class="hidden"></div>
+      <div id="flow-error" class="status-error hidden"></div>
+      <div class="modal-actions">
+        <button class="secondary" onclick="closeModal()">Close</button>
+        <button class="secondary" onclick="flowSubmit(true)">Check first</button>
+        <button class="primary" id="flow-go" onclick="flowSubmit(false)">Create site</button>
+      </div>
+    </div>`);
+  flowLoadZones();
+  flowLoadCerts();
+}
+
+let FLOW_ZONES = [];
+async function flowLoadZones() {
+  const svc = $("flow-bind").value;
+  try {
+    const r = await api(`/api/module/${encodeURIComponent(svc)}/proxy/api/v1/zones`);
+    FLOW_ZONES = (r.data || []).map((z) => z.name).filter((n) => n && !/\.(arpa)$/.test(n) && n !== ".");
+  } catch (e) { FLOW_ZONES = []; }
+  $("flow-zone").innerHTML = FLOW_ZONES.map((z) => `<option value="${esc(z)}">${esc(z)}</option>`).join("")
+    || `<option value="">no zones</option>`;
+  flowPickZone();
+}
+function flowPickZone() {
+  const host = $("flow-host").value.trim().toLowerCase().replace(/\.$/, "");
+  // The longest zone the hostname is inside.
+  const best = FLOW_ZONES.filter((z) => host === z || host.endsWith("." + z)).sort((x, y) => y.length - x.length)[0];
+  if (best) $("flow-zone").value = best;
+}
+async function flowLoadCerts() {
+  const svc = $("flow-nginx").value;
+  let certs = [];
+  try { certs = (await api(`/api/module/${encodeURIComponent(svc)}/proxy/api/v1/ssl`)).data || []; } catch (e) {}
+  $("flow-cert").innerHTML = `<option value="">none (HTTP only)</option>`
+    + certs.map((c) => `<option value="${esc(c.name)}">${esc(c.name)}</option>`).join("");
+}
+
+function flowShowSteps(steps) {
+  const el = $("flow-steps");
+  el.innerHTML = `<table><tbody>${steps.map((s) => `<tr>
+      <td style="width:1.5em">${s.ok ? '<span style="color:var(--green)">&#10003;</span>' : '<span style="color:var(--red)">&#10007;</span>'}</td>
+      <td>${esc(s.step)}${s.detail ? `<div class="small-text">${esc(s.detail)}</div>` : ""}</td></tr>`).join("")}</tbody></table>`;
+  el.classList.remove("hidden");
+}
+
+async function flowSubmit(planOnly) {
+  const err = $("flow-error");
+  err.classList.add("hidden");
+  const body = {
+    hostname: $("flow-host").value.trim(),
+    upstream: $("flow-upstream").value.trim(),
+    nginx: $("flow-nginx").value,
+    bind: $("flow-bind").value,
+    zone: $("flow-zone").value,
+    record_type: $("flow-rtype").value,
+    record_value: $("flow-rvalue").value.trim(),
+    certificate: $("flow-cert").value,
+    websocket: $("flow-ws").checked,
+    redirect_http: $("flow-redirect").checked,
+  };
+  const go = $("flow-go");
+  go.disabled = true;
+  try {
+    const r = await fetch(planOnly ? "/api/flows/new-site/plan" : "/api/flows/new-site", {
+      method: "POST", credentials: "same-origin",
+      headers: { ...CSRF_HEADERS, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    if (r.status === 401) { closeModal(); showLogin(); return; }
+    const d = await r.json().catch(() => ({}));
+    if (planOnly) {
+      if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+      flowShowSteps(d.data.checks.map((c) => ({ step: c.check, ok: c.ok, detail: c.detail })));
+      toast(d.data.ready ? "All checks pass; ready to create" : "Some checks fail; see the list", d.data.ready);
+      return;
+    }
+    if (d.data && d.data.steps) flowShowSteps(d.data.steps);
+    if (!r.ok) throw new Error(d.error || "HTTP " + r.status);
+    toast(`${body.hostname} created`);
+    go.textContent = "Done";
+    if (CURRENT_VIEW === "nginx") ngxSites();
+    return;
+  } catch (e) {
+    err.textContent = e.message;
+    err.classList.remove("hidden");
+  } finally {
+    if (go.textContent !== "Done") go.disabled = false;
+  }
+}

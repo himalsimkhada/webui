@@ -117,6 +117,7 @@ pleasant.
 | **Built-in metrics** | `/metrics`, `/healthz`, `/readyz` (Prometheus text, dependency-free) for this portal, plus aggregated backend metrics on the dashboard. |
 | **System status** | Host uptime, load, CPU cores, memory/swap/disk usage. |
 | **Users and roles** | Personal accounts as *viewer* (read only), *operator* (also change nginx and BIND) or *admin* (also services, users, backups). |
+| **New site in one step** | One form creates the nginx reverse-proxy site (optionally with a saved certificate), checks and reloads nginx, then adds the DNS record in BIND. If any step fails, the earlier ones are undone. |
 | **Audit log** | Every change, login and backup download with user, address, time and result; filterable in the UI. |
 | **Access protection** | Per-backend API tokens kept server-side, 30-min *remember me* auto-logout, brute-force lockout (5 failures → 15 min), dark/light mode. |
 
@@ -322,6 +323,8 @@ The bundled backends match this out of the box:
 | GET · POST | `/api/users` | List / create users (admin; POST body: `username`, `password`, `role`) |
 | PUT · DELETE | `/api/users/<id>` | Change `role`, `disabled` or `password` / delete a user (admin) |
 | GET | `/api/audit` | Audit log, newest first (admin; `limit`, `before`, `user`, `q`) |
+| POST | `/api/flows/new-site/plan` | Check a new site without changing anything (operator) |
+| POST | `/api/flows/new-site` | Create an nginx site and its DNS record, undone on failure (operator; body: `hostname`, `zone`, `record_type` A/AAAA/CNAME, `record_value`, `upstream`, `nginx`, `bind`, optional `certificate`, `websocket`, `redirect_http`, `site_name`) |
 | GET | `/api/system` | Host status (uptime/load/mem/disk) |
 | GET · POST | `/api/services` | List / register backend services (POST body: `name`, `type`, `url`, `token`) |
 | PUT · DELETE | `/api/services/<name>` | Update / remove a service (omit `token` to keep it, `""` to remove it) |
@@ -378,6 +381,7 @@ publishes only that tag and marks the release as a pre-release.
 webui/
 ├── app.py            # Flask facade — auth, roles, dashboard, proxy, probes
 ├── accounts.py       # users and the audit log (SQLite, webui.db)
+├── site_flow.py      # "new site" flow: nginx site + DNS record, with rollback
 ├── backends.py       # proxy client (bearer tokens), module map from the registry
 ├── registry.py       # persistent service registry (services.json, UI-managed)
 ├── metrics.py        # dependency-free prometheus metrics

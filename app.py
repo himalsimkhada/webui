@@ -9,13 +9,14 @@ from datetime import timedelta
 from flask import Flask, Response, g, jsonify, render_template, request, session
 import accounts
 import backends
+import site_flow
 import metrics
 import registry
 import system_info
 
 app = Flask(__name__)
 log = logging.getLogger("webui")
-VERSION = "2.1.0"  # the release workflow checks the git tag against this
+VERSION = "2.2.0"  # the release workflow checks the git tag against this
 
 
 def _env_flag(name):
@@ -188,7 +189,7 @@ READ_ONLY_POSTS = ("api/check", "api/control/check", "api/zone/preview", "api/di
 
 
 def _is_read():
-    if request.method in SAFE_METHODS:
+    if request.method in SAFE_METHODS or request.path == "/api/flows/new-site/plan":
         return True
     sub = _proxy_subpath()
     return request.method == "POST" and sub is not None and sub.strip("/") in READ_ONLY_POSTS
@@ -209,6 +210,8 @@ def _required_role():
         return "viewer"
     if path.startswith("/api/users") or path.startswith("/api/audit"):
         return "admin"
+    if path.startswith("/api/flows/"):
+        return "operator"       # same rights as making the changes by hand
     if path.startswith("/api/services/") and path.endswith("/test"):
         return "viewer"         # a health probe changes nothing
     return "viewer" if read else "admin"
@@ -473,6 +476,37 @@ def api_audit():
         user=request.args.get("user") or None,
         text=request.args.get("q") or None,
     ))
+
+
+# ── New site flow (nginx site + DNS record) ─────────────────────────────────
+
+@app.route("/api/flows/new-site/plan", methods=["POST"])
+def api_new_site_plan():
+    try:
+        req, checks = site_flow.plan(request.get_json(silent=True) or {}, _current_user()["username"])
+    except site_flow.FlowError as e:
+        return _err(str(e))
+    return _ok({"request": req, "checks": checks, "ready": all(c["ok"] for c in checks)})
+
+
+@app.route("/api/flows/new-site", methods=["POST"])
+def api_new_site():
+    data = request.get_json(silent=True) or {}
+    try:
+        result = site_flow.run(data, _current_user()["username"])
+    except site_flow.FlowError as e:
+        g.audit_detail = f"refused: {e}"
+        return _err(str(e))
+    req = result["request"]
+    failed = next((s["step"] for s in result["steps"] if not s["ok"]), "")
+    outcome = ("created" if result["ok"]
+               else f"stopped at {failed}; nothing changed" if failed.startswith("preflight")
+               else f"failed at {failed}; undone")
+    g.audit_detail = (f"{req['hostname']} -> {req['upstream']} (nginx {req['nginx']}, "
+                      f"{req['record_type']} {req['record_value']} on {req['bind']}): {outcome}")
+    return jsonify({"ok": result["ok"], "data": result,
+                    **({} if result["ok"] else {"error": "The site was not created; see the steps"})}), \
+        (200 if result["ok"] else 409)
 
 
 # ── Dashboard ───────────────────────────────────────────────────────────────
